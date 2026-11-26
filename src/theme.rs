@@ -17,9 +17,9 @@ pub mod font {
     /// The count, name and port, at agent-usage-overlay's text size.
     pub const STRIP_SIZE: f32 = 13.0;
     pub const MENU_SIZE: f32 = 13.0;
-    /// The count uses the `tnum` feature: Atkinson's default digits are
-    /// proportional, so "1/3" and "2/3" would otherwise differ in width.
-    pub const COUNT_FEATURE: [u8; 4] = *b"tnum";
+    pub const DIFF_SIZE: f32 = 12.0;
+    /// The strip count and menu diff counts use tabular digits.
+    pub const COUNT_FEATURE: u32 = u32::from_le_bytes(*b"tnum");
 
     /// Ships with Windows 11; never embedded.
     pub const ICON_FAMILY: &str = "Segoe Fluent Icons";
@@ -54,6 +54,8 @@ pub mod color {
     pub const MENU_BORDER: Rgb = 0x3a3a3a;
     /// The name, branch and port of a project that isn't running.
     pub const STOPPED: Rgb = 0x949494;
+    pub const DIFF_ADDED: Rgb = 0xa4cba4;
+    pub const DIFF_REMOVED: Rgb = 0xd6a4a1;
 
     /// The globe while no servers are running.
     pub const GLOBE_EMPTY: Rgb = 0x6b6b6b;
@@ -101,6 +103,8 @@ pub mod menu {
     pub const EDITOR_INSET_Y: f32 = 2.0;
     pub const EDITOR_RADIUS: f32 = 3.0;
     pub const FOCUS_STROKE: f32 = 1.0;
+    pub const BRANCH_TO_DIFF: f32 = 9.0;
+    pub const DIFF_GAP: f32 = 5.0;
     /// 44 screen pixels at 150% Windows scale, including the spinner slot.
     pub const NAME_TO_PORT_MIN: f32 = 44.0 / 1.5;
 

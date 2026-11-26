@@ -2,7 +2,7 @@
 //! the UI thread. Window procedures reach the shared state through `with`.
 
 use crate::{
-    branches::Branches,
+    branches::{Branches, Diffs},
     editor, instance,
     menu_controls::Controls,
     projects::Projects,
@@ -14,7 +14,9 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    fmt::Write,
     mem::{take, zeroed},
+    ops::Range,
     path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
     ptr::{null, null_mut},
@@ -55,7 +57,7 @@ const POLL_MS: u32 = 1000;
 /// Posted for a click outside the menu and its native popup.
 const BUTTON_DOWN: u32 = WM_APP;
 const FOREGROUND_CHANGED: u32 = WM_APP + 1;
-const VIEW_READY: u32 = WM_APP + 3;
+const REFRESH_MENU: u32 = WM_APP + 3;
 const EDITOR_READY: u32 = WM_APP + 4;
 
 const STRIP_TEXT: Style = Style(font::STRIP_SIZE, Face::Regular, 0);
@@ -63,11 +65,8 @@ const MENU_TEXT: Style = Style(font::MENU_SIZE, Face::Regular, 0);
 const MENU_ITALIC: Style = Style(font::MENU_SIZE, Face::Italic, 0);
 const ICON: Style = Style(font::ICON_SIZE, Face::Icon, 0);
 const ACTION_ICON: Style = Style(font::ACTION_SIZE, Face::Icon, 0);
-const COUNT_TEXT: Style = Style(
-    font::STRIP_SIZE,
-    Face::Regular,
-    u32::from_le_bytes(font::COUNT_FEATURE),
-);
+const COUNT_TEXT: Style = Style(font::STRIP_SIZE, Face::Regular, font::COUNT_FEATURE);
+const DIFF_TEXT: Style = Style(font::DIFF_SIZE, Face::Regular, font::COUNT_FEATURE);
 
 /// The globe keeps its place in every state; the count, or the name, follows it.
 const GLOBE: Rect = [
@@ -96,6 +95,7 @@ enum MenuFocus {
 #[derive(Clone, Copy, PartialEq)]
 enum Zone {
     Body,
+    Diff,
     Editor,
     Action,
     Clear,
@@ -111,6 +111,14 @@ enum Row {
         server: Option<usize>,
         project: Option<usize>,
     },
+}
+
+/// The count labels and their hit area, relative to the start of the project name.
+#[derive(Default)]
+struct RowCounts {
+    bounds: Range<f32>,
+    labels: Vec<(f32, String, Rgb)>,
+    description: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -184,6 +192,7 @@ struct State {
     renderer: Renderer,
     scanner: Scanner,
     branches: Branches,
+    diffs: Diffs,
     servers: Vec<Server>,
     projects: Projects,
     /// Saved commands that have not listened yet.
@@ -195,7 +204,7 @@ struct State {
     view: HWND,
     menu: HWND,
     /// The visible rows, shared by painting, sizing and pointer hit tests.
-    menu_rows: Vec<Row>,
+    menu_rows: Vec<(Row, RowCounts)>,
     menu_w: f32,
     mode: Mode,
     /// The mouse hook, while the toggle view is open.
@@ -237,6 +246,15 @@ fn contains(rect: Rect, (x, y): (f32, f32)) -> bool {
     x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]
 }
 
+/// `observe` keeps one project per folder, including those serving multiple ports.
+fn menu_dirs(projects: &Projects) -> impl Iterator<Item = &str> {
+    projects
+        .list()
+        .iter()
+        .filter(|project| project.default || project.server.is_some())
+        .map(|project| project.launch.dir.as_str())
+}
+
 pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let renderer = Renderer::new()?;
@@ -266,10 +284,15 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
             WINEVENT_OUTOFCONTEXT,
         )
     };
+    let menu_handle = menu as usize;
+    let wake_git = move || unsafe {
+        PostMessageW(menu_handle as HWND, REFRESH_MENU, 0, 0);
+    };
     STATE.set(Some(State {
         renderer,
         scanner: Scanner::default(),
-        branches: Branches::new(),
+        branches: Branches::new(wake_git),
+        diffs: Diffs::new(wake_git),
         servers: Vec::new(),
         projects: Projects::load(),
         starting: Vec::new(),
@@ -301,6 +324,9 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
         let servers = state.scanner.scan();
         state.apply(servers);
         state.try_menu_request();
+        // A slow past run must not hold up the first server-menu counts.
+        let dirs: Vec<_> = menu_dirs(&state.projects).collect();
+        state.branches.refresh(&dirs, true);
     });
     let result = TaskbarHost::builder(full_width as f64)
         .height_dip(strip::HEIGHT as f64)
@@ -320,7 +346,7 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
                 state.view = view;
                 state.dpi = surface.dpi;
                 // The host positions and shows this child after the factory returns.
-                unsafe { PostMessageW(state.menu, VIEW_READY, 0, 0) };
+                unsafe { PostMessageW(state.menu, REFRESH_MENU, 0, 0) };
             });
             Ok(View(view))
         })
@@ -338,9 +364,9 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
         if !foreground_hook.is_null() {
             UnhookWinEvent(foreground_hook);
         }
-        DestroyWindow(menu);
     }
     STATE.take();
+    unsafe { DestroyWindow(menu) };
     result
 }
 
@@ -530,30 +556,13 @@ impl State {
         for index in started {
             self.open(&self.servers[index]);
         }
-        // Keep menu geometry still while a click or drag is in progress.
-        if self.pressed.is_none() && self.drag.is_none() {
-            // observe keeps a project for every readable running folder, too.
-            let dirs = self
-                .projects
-                .list()
-                .iter()
-                .map(|p| p.launch.dir.clone())
-                .collect();
-            if self.branches.refresh(dirs) {
-                if self.menu_open() {
-                    self.show_menu();
-                } else if self.hover == Some(Part::Label) {
-                    self.arm_hover(menu::SHOW_DELAY_MS);
-                }
-            }
-        }
+        self.refresh_git(true);
         if self.menu_open() && self.mode == Mode::Normal {
             self.editor_ready();
             if self.editor.exe.is_some() {
                 self.check_editor(true);
             }
         }
-        self.try_menu_request();
     }
 
     /// Takes in a new scan and repaints.
@@ -648,13 +657,15 @@ impl State {
         let toggle = self.mode == Mode::Toggle;
         let part = self
             .slots()
-            .find(|&(_, rect)| contains(rect, at))
-            .and_then(|(row, rect)| {
+            .find(|&(_, rect, _)| contains(rect, at))
+            .and_then(|(row, rect, counts)| {
+                let x_from_name = at.0 - (rect[0] + menu::ROW_PAD_X);
                 let zone = match row {
                     Row::Close => Zone::Action,
                     Row::Item { .. } if !toggle && contains(row_buttons(rect).1, at) => {
                         Zone::Editor
                     }
+                    Row::Item { .. } if counts.bounds.contains(&x_from_name) => Zone::Diff,
                     Row::Item { .. } if !toggle => Zone::Body,
                     Row::Item { .. } if at.0 >= rect[2] - menu::ROW_PAD_X - font::ACTION_SIZE => {
                         Zone::Action
@@ -768,6 +779,9 @@ impl State {
     }
 
     fn press(&mut self, button: Input) {
+        if matches!(self.hover, Some(Part::Row(_, Zone::Diff))) {
+            return;
+        }
         if self.focus == MenuFocus::FindingFirst {
             self.focus = MenuFocus::Keyboard;
         }
@@ -820,6 +834,8 @@ impl State {
             return;
         }
         self.pressed = None;
+        // Apply any deferred Git result after this action has used its original target.
+        unsafe { PostMessageW(self.menu, REFRESH_MENU, 0, 0) };
         if self.target(input) == Some(part) {
             if input != Input::Middle {
                 return self.activate(part);
@@ -938,6 +954,11 @@ impl State {
 
     fn show_menu(&mut self) {
         let opening = !self.menu_open();
+        if opening && self.mode == Mode::Normal {
+            // A result or file change can beat its window message to this first frame.
+            self.refresh_branches(false);
+            self.refresh_diffs(true);
+        }
         let rows = self.rows();
         let can_open = match rows.as_slice() {
             [] => false,
@@ -956,17 +977,19 @@ impl State {
             self.rehover();
             return;
         }
-        let widest = rows
-            .iter()
-            .map(|&row| self.row_width(row))
-            .fold(0.0, f32::max);
-        self.menu_rows = rows;
+        self.menu_rows.clear();
+        let mut widest = 0.0_f32;
+        for row in rows {
+            let (width, counts) = self.measure_row(row);
+            widest = widest.max(width);
+            self.menu_rows.push((row, counts));
+        }
         let inset = menu::BORDER + menu::PAD;
         let width = widest + 2.0 * (menu::ROW_PAD_X + inset);
         let scale = self.scale();
         let w = (width * scale).ceil() as i32;
         self.menu_w = w as f32 / scale;
-        let height = self.slots().last().map_or(0.0, |(_, rect)| rect[3]) + inset;
+        let height = self.slots().last().map_or(0.0, |(_, rect, _)| rect[3]) + inset;
         let h = (height * scale).ceil() as i32;
         if opening {
             self.cancel_hover_timer();
@@ -1049,6 +1072,38 @@ impl State {
         }
     }
 
+    fn refresh_branches(&mut self, poll: bool) -> bool {
+        let dirs: Vec<_> = self
+            .projects
+            .list()
+            .iter()
+            .map(|p| p.launch.dir.as_str())
+            .collect();
+        self.branches.refresh(&dirs, poll)
+    }
+
+    fn refresh_diffs(&mut self, opening: bool) -> bool {
+        let dirs: Vec<_> = menu_dirs(&self.projects)
+            .filter_map(|dir| Some((dir, self.branches.get(dir)?)))
+            .collect();
+        self.diffs.refresh(&dirs, opening)
+    }
+
+    fn refresh_git(&mut self, poll: bool) {
+        let open = self.menu_open();
+        let normal = self.mode == Mode::Normal;
+        let held = open && (self.pressed.is_some() || self.drag.is_some());
+        // Keep a held row fixed. Preparing counts cannot resize the Defaults view.
+        let branches_changed = !held && self.refresh_branches(poll);
+        let diffs_changed = (!held || !normal) && self.refresh_diffs(false);
+        if open && (branches_changed || (normal && diffs_changed)) {
+            self.show_menu();
+        } else if !open && branches_changed && self.hover == Some(Part::Label) {
+            self.arm_hover(menu::SHOW_DELAY_MS);
+        }
+        self.try_menu_request();
+    }
+
     fn check_editor(&mut self, installation: bool) {
         let mut groups = HashMap::<_, Vec<_>>::new();
         if installation && !self.editor_scans.contains_key(&EditorSource::Installation) {
@@ -1056,7 +1111,11 @@ impl State {
         }
         if self.editor.exe.is_some() {
             let mut seen = HashSet::new();
-            for dir in self.menu_rows.iter().filter_map(|&row| self.row_dir(row)) {
+            for dir in self
+                .menu_rows
+                .iter()
+                .filter_map(|&(row, _)| self.row_dir(row))
+            {
                 let source = EditorSource::folder(dir);
                 if !self.editor_scans.contains_key(&source) && seen.insert(dir) {
                     groups
@@ -1152,6 +1211,7 @@ impl State {
 
     fn enabled(&self, part: Part) -> bool {
         match part {
+            Part::Row(_, Zone::Diff) => false,
             Part::Row(Row::Item { server, project }, Zone::Body) => {
                 self.mode == Mode::Normal
                     && (server.is_some() || project.is_some_and(|p| !self.is_starting(p)))
@@ -1222,7 +1282,7 @@ impl State {
             }
         };
         let mut controls = Vec::new();
-        for (row, rect) in self.slots() {
+        for (row, rect, counts) in self.slots() {
             let Row::Item { server, project } = row else {
                 continue;
             };
@@ -1236,7 +1296,7 @@ impl State {
                 (id.clone(), Zone::Body),
                 body_part,
                 pixels(body),
-                format!("{verb} {name} on port {port}"),
+                format!("{verb} {name} on port {port}{}", counts.description),
                 self.enabled(body_part),
             ));
             controls.push((
@@ -1260,7 +1320,7 @@ impl State {
             // Give Start an immediately usable action. An earlier starting row's ribbon may
             // become the first action as its folder is checked, until the user navigates.
             let mut pending = false;
-            let first = self.menu_rows.iter().find_map(|&row| {
+            let first = self.menu_rows.iter().find_map(|&(row, _)| {
                 if !matches!(row, Row::Item { .. }) {
                     return None;
                 }
@@ -1375,7 +1435,7 @@ impl State {
         let split = self.projects.split();
         let to = self
             .slots()
-            .filter_map(|(row, rect)| match row {
+            .filter_map(|(row, rect, _)| match row {
                 Row::Item {
                     project: Some(p), ..
                 } if p < split && rect[1] <= y => Some(p),
@@ -1386,7 +1446,10 @@ impl State {
         if to != from {
             self.projects.reorder(from, to);
             self.drag = Some(to);
-            self.menu_rows = self.rows();
+            // Reordering defaults only changes row indices. The panel geometry stays fixed.
+            for (row, (slot, _)) in self.rows().into_iter().zip(&mut self.menu_rows) {
+                *slot = row;
+            }
             self.invalidate(self.menu);
         }
     }
@@ -1397,6 +1460,7 @@ impl State {
         }
         self.projects.save();
         self.rehover();
+        unsafe { PostMessageW(self.menu, REFRESH_MENU, 0, 0) };
         // Last, since this sends WM_CAPTURECHANGED.
         unsafe {
             if GetCapture() == self.menu {
@@ -1474,17 +1538,17 @@ impl State {
     }
 
     /// The open view's rows and where each one is.
-    fn slots(&self) -> impl Iterator<Item = (Row, Rect)> + '_ {
+    fn slots(&self) -> impl Iterator<Item = (Row, Rect, &RowCounts)> {
         let inset = menu::BORDER + menu::PAD;
         let mut top = inset;
-        self.menu_rows.iter().map(move |&row| {
+        self.menu_rows.iter().map(move |(row, counts)| {
             let height = match row {
                 Row::Line => 2.0 * menu::LINE_MARGIN + menu::LINE_H,
                 Row::Close | Row::Item { .. } => menu::ROW_H,
             };
             let rect = [inset, top, self.menu_w - inset, top + height];
             top += height + menu::ROW_GAP;
-            (row, rect)
+            (*row, rect, counts)
         })
     }
 
@@ -1518,25 +1582,48 @@ impl State {
         (name, branch, format!(":{port}"), style)
     }
 
-    /// A row's full content width in the current view, before side padding.
-    fn row_width(&self, row: Row) -> f32 {
+    /// Measure the row once for panel sizing, count placement and pointer hits.
+    fn measure_row(&self, row: Row) -> (f32, RowCounts) {
+        let mut counts = RowCounts::default();
         let (server, project) = match row {
             Row::Item { server, project } => (server, project),
-            Row::Close => return self.renderer.measure("Close defaults", MENU_TEXT),
-            Row::Line => return 0.0,
+            Row::Close => return (self.renderer.measure("Close defaults", MENU_TEXT), counts),
+            Row::Line => return (0.0, counts),
         };
         let (name, branch, port, style) = self.item(server, project);
-        let mut width = self.renderer.measure(name, style)
-            + self.renderer.measure(&branch, MENU_ITALIC)
-            + menu::NAME_TO_PORT_MIN
-            + self.renderer.measure(&port, style);
+        let mut width =
+            self.renderer.measure(name, style) + self.renderer.measure(&branch, MENU_ITALIC);
+        if self.mode == Mode::Normal
+            && let Some(dir) = self.row_dir(row)
+            && let Some(branch) = self.branches.get(dir)
+            && let Some(diff) = self.diffs.get(dir, branch)
+        {
+            let start = width + menu::BRANCH_TO_DIFF;
+            let mut left = start;
+            for (count, sign, color, verb) in [
+                (diff.added, '+', color::DIFF_ADDED, "added"),
+                (diff.removed, '−', color::DIFF_REMOVED, "removed"),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let text = format!("{sign}{count}");
+                width = left + self.renderer.measure(&text, DIFF_TEXT);
+                counts.labels.push((left, text, color));
+                left = width + menu::DIFF_GAP;
+                let unit = if count == 1 { "line" } else { "lines" };
+                let _ = write!(counts.description, ", {count} {unit} {verb}");
+            }
+            counts.bounds = start..width;
+        }
+        width += menu::NAME_TO_PORT_MIN + self.renderer.measure(&port, style);
         if self.mode == Mode::Toggle {
             width += 2.0 * (font::ACTION_SIZE + menu::ICON_TO_TEXT);
         } else {
             // The button supplies the right padding already counted by show_menu.
             width += menu::EDITOR_W - menu::ROW_PAD_X;
         }
-        width
+        (width, counts)
     }
 
     fn highlight(&self, pressed: bool, rect: Rect, radius: f32) {
@@ -1607,7 +1694,7 @@ impl State {
             ];
             r.fill(inside, strip::HIT_RADIUS - menu::BORDER, color::MENU, 1.0);
             let focus = self.controls.focused();
-            for (row, rect) in self.slots() {
+            for (row, rect, counts) in self.slots() {
                 let (server, project) = match row {
                     Row::Item { server, project } => (server, project),
                     _ => (None, None),
@@ -1656,7 +1743,7 @@ impl State {
                                 );
                             }
                         }
-                        self.paint_item(server, project, content, accent);
+                        self.paint_item(server, project, content, accent, counts);
                     }
                 }
             }
@@ -1697,6 +1784,7 @@ impl State {
         project: Option<usize>,
         content: Rect,
         accent: Rgb,
+        counts: &RowCounts,
     ) {
         let r = &self.renderer;
         let (name, branch, port, style) = self.item(server, project);
@@ -1734,6 +1822,11 @@ impl State {
             let mut branch_rect = text;
             branch_rect[0] += r.measure(name, style);
             r.text(&branch, MENU_ITALIC, branch_rect, Align::Leading, ink);
+        }
+        for (left, count, color) in &counts.labels {
+            let mut bounds = text;
+            bounds[0] += left;
+            r.text(count, DIFF_TEXT, bounds, Align::Leading, *color);
         }
         r.text(&port, style, text, Align::Trailing, ink);
         if server.is_none() && project.is_some_and(|p| self.is_starting(p)) {
@@ -1942,11 +2035,11 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     let request = instance::MenuRequest::from_message(w, l);
                     if request.is_fresh() {
                         state.menu_request = Some(request);
-                        state.try_menu_request();
+                        state.refresh_git(false);
                     }
                 });
             }
-            VIEW_READY => _ = with(State::try_menu_request),
+            REFRESH_MENU => _ = with(|state| state.refresh_git(false)),
             EDITOR_READY => _ = with(State::editor_ready),
             WM_CAPTURECHANGED => _ = with(State::end_drag),
             BUTTON_DOWN => _ = with(|state| state.button_down(w as u32, l as HWND)),

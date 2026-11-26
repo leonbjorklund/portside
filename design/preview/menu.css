@@ -6,6 +6,8 @@
   --ps-menu-text: #f1f3f4;
   --ps-menu-dim: #9c9c9c;
   --ps-menu-stopped: #949494;
+  --ps-menu-added: #a4cba4;
+  --ps-menu-removed: #d6a4a1;
   --ps-menu-accent: var(--ps-menu-dim);
   --ps-menu-border: #3a3a3a;
   --ps-menu-rounding: var(--ps-menu-pixel, var(--ps-menu-device-pixel, 1px));
@@ -67,6 +69,7 @@
 .ps-menu .ps-menu-row[data-status="running"] { color: var(--ps-menu-text); }
 .ps-menu-label { margin-inline-end: auto; }
 .ps-menu-branch { font-style: italic; }
+.ps-menu-branch::before { content: " · "; }
 .ps-menu-port { position: relative; margin-inline-start: calc(44px / 1.5); }
 
 .ps-menu .ps-menu-close {
@@ -102,17 +105,39 @@
   outline-offset: -1px;
 }
 
-/* The server action and the editor action each own their part of the row. */
+/* The button shares a grid cell with its text. Only the counts intercept clicks. */
+.ps-menu-row:has(> .ps-menu-body) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+}
+
 .ps-menu .ps-menu-body {
+  grid-area: 1 / 1;
+  align-self: stretch;
+  padding: 0;
+  border-radius: 4px;
+}
+.ps-menu-content {
+  grid-area: 1 / 1;
+  padding-inline-start: var(--ps-row-pad-x);
+  pointer-events: none;
+}
+.ps-menu-content,
+.ps-menu-content :is(.ps-menu-label, .ps-menu-branch),
+.ps-menu-diff {
   display: flex;
-  flex: 1 0 auto;
   align-self: stretch;
   align-items: center;
-  padding-block: 0;
-  padding-inline: var(--ps-row-pad-x) 0;
-  border-radius: 4px;
-  white-space: pre;
 }
+.ps-menu-diff {
+  margin-inline-start: 9px;
+  gap: 5px;
+  font: normal 12px/1 "Portside Atkinson", sans-serif;
+  font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+}
+.ps-menu-added { color: var(--ps-menu-added); }
+.ps-menu-removed { color: var(--ps-menu-removed); }
 
 .ps-menu .ps-menu-editor {
   position: relative;

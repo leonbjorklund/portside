@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod branches;
+mod changes;
 mod editor;
 mod fetch;
 mod instance;

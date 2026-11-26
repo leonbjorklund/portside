@@ -27,6 +27,8 @@
 body { margin: 0; }
 main { max-width: 920px; margin: 0 auto; padding: clamp(28px, 10vh, 90px) clamp(12px, 4vw, 44px); }
 .heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.heading-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.heading-actions a { color: #c1cedc; text-underline-offset: 3px; }
 h1 { margin: 0; font: 400 clamp(22px, 4vw, 30px)/1.15 'Portside Atkinson', sans-serif; }
 
 .heading button, .controls button, .controls select {

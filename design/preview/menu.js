@@ -91,6 +91,17 @@
     return node;
   }
 
+  function appendDiff(branch, diff, description) {
+    const counts = element("span", "ps-menu-diff");
+    for (const [change, sign] of [["added", "+"], ["removed", "−"]]) {
+      const total = diff[change];
+      if (!total) continue;
+      counts.append(element("span", `ps-menu-${change}`, sign + total));
+      description.push(`${total} ${total === 1 ? "line" : "lines"} ${change}`);
+    }
+    if (counts.childElementCount) branch.append(counts);
+  }
+
   function projectRow(project, defaultsView, onAction) {
     const running = project.status === "running";
     const starting = project.status === "starting";
@@ -99,16 +110,20 @@
     row.dataset.id = project.id;
     row.dataset.status = project.status;
     row.dataset.default = String(Boolean(project.default));
+    const description = [project.name, project.branch, `port ${project.port}`, project.status].filter(Boolean);
     const label = element("span", "ps-menu-label", project.name);
-    if (project.branch) label.append(element("i", "ps-menu-branch", ` · ${project.branch}`));
+    if (project.branch) {
+      const branch = element("i", "ps-menu-branch", project.branch);
+      if (!defaultsView && project.diff) appendDiff(branch, project.diff, description);
+      label.append(branch);
+    }
     const port = element("span", "ps-menu-port", `:${project.port}`);
     if (starting) {
       const spinner = element("span", "ps-menu-spinner");
       spinner.setAttribute("aria-hidden", "true");
       port.prepend(spinner);
     }
-    const description = [project.name, project.branch, `port ${project.port}`, project.status].filter(Boolean).join(", ");
-    row.setAttribute("aria-label", description);
+    row.setAttribute("aria-label", description.join(", "));
     if (defaultsView) {
       let leading = element("span", "ps-menu-leading");
       if (project.default) leading = control(project, "reorder", onAction);
@@ -117,7 +132,9 @@
     } else {
       const serverAction = running ? "Open" : "Start";
       const body = button("ps-menu-body", `${serverAction} ${project.name} on port ${project.port}`);
-      body.append(label, port);
+      const content = element("div", "ps-menu-content");
+      content.setAttribute("aria-hidden", "true");
+      content.append(label, port);
       body.disabled = starting;
       body.addEventListener("click", () => onAction({ type: running ? "open" : "start", id: project.id }));
       body.addEventListener("auxclick", event => {
@@ -127,7 +144,7 @@
       editor.title = `Open ${project.name} in VS Code`;
       editor.setAttribute("aria-label", editor.title);
       editor.addEventListener("click", () => onAction({ type: "open-editor", id: project.id }));
-      row.append(body, editor);
+      row.append(body, content, editor);
     }
     return row;
   }
@@ -158,8 +175,12 @@
       close.addEventListener("click", () => onAction({ type: "close" }));
       panel.append(close);
     }
-    // Prevent the browser's middle-button autoscroll from taking over the strip.
-    panel.addEventListener("mousedown", event => { if (event.button === 1) event.preventDefault(); });
+    // Suppress middle-button autoscroll and keep keyboard focus when clicking counts.
+    panel.addEventListener("mousedown", event => {
+      if (event.button === 1 || (event.button === 0 && event.target.closest(".ps-menu-diff"))) {
+        event.preventDefault();
+      }
+    });
     panel.addEventListener("auxclick", event => { if (event.button === 1) event.preventDefault(); });
     return panel;
   }

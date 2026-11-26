@@ -2,6 +2,7 @@
   // Names, branches and ports come from the snapshot.
   const designKit = {
     id: 'design-kit', name: 'design-kit', port: 8000, branch: 'main', default: true, status: 'running',
+    diff: { added: 22, removed: 9 },
   };
   const history = [
     ['unlist-me', 5173, 'main'],
@@ -22,14 +23,24 @@
     snapshot: [designKit, ...history],
     mixed: [
       designKit,
-      { ...portal, default: true },
+      { ...portal, default: true, diff: { added: 8, removed: 3 } },
       { ...preview, branch: '', default: true },
       { ...unlist, status: 'running' }, history[4],
     ],
     single: [{ ...preview, branch: '', status: 'running' }],
-    stopped: [{ ...designKit, status: 'stopped' }, { ...portal, default: true }],
+    stopped: [
+      { ...designKit, status: 'stopped', diff: { added: 22 } },
+      { ...portal, default: true, diff: { removed: 3 } },
+    ],
     empty: [],
   };
+
+  const params = new URLSearchParams(location.search);
+  const rowLayout = params.get('row-layout');
+  if (['original', 'taller', 'stacked'].includes(rowLayout)) {
+    document.body.dataset.rowLayout = rowLayout;
+  }
+  const showDiff = !document.body.dataset.rowLayout || (rowLayout !== 'original' && params.get('diff') === 'sample');
 
   const desktop = document.querySelector('#desktop');
   const shelf = document.querySelector('#panel-shelf');
@@ -100,7 +111,7 @@
   function loadExample() {
     for (const timer of starts.values()) clearTimeout(timer);
     starts.clear();
-    projects = examples[example.value].map(p => ({ ...p }));
+    projects = examples[example.value].map(p => ({ ...p, diff: showDiff ? p.diff : undefined }));
     selectedId = projects.find(p => p.status === 'running')?.id;
     exited = false;
     setView(view);
@@ -214,7 +225,7 @@
   }
 
   async function init() {
-    const initialExample = new URLSearchParams(location.search).get('example');
+    const initialExample = params.get('example');
     if (Object.hasOwn(examples, initialExample)) example.value = initialExample;
     await Promise.allSettled([
       document.fonts.load('13px "Portside Atkinson"'),

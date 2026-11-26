@@ -1,15 +1,17 @@
-//! Current checkout labels and worktree roots, read off the UI thread.
+//! Checkout labels, worktree roots and line counts, read off the UI thread.
 
+use crate::changes::{ChangeWatch, Wake};
 use std::{
+    collections::HashMap,
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::Read,
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     ptr::null_mut,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -18,7 +20,11 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_BROKEN_PIPE, GetLastError},
-    System::{Pipes::PeekNamedPipe, Threading::CREATE_NO_WINDOW},
+    System::{
+        IO::CancelSynchronousIo,
+        Pipes::PeekNamedPipe,
+        Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+    },
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -39,7 +45,7 @@ pub struct Branches {
 }
 
 impl Branches {
-    pub fn new() -> Self {
+    pub fn new(ready: impl Fn() + Send + 'static) -> Self {
         let (requests, folders) = mpsc::channel::<Request>();
         let (results, receiver) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -55,6 +61,7 @@ impl Branches {
                 if results.send((cancelled, entries)).is_err() {
                     break;
                 }
+                ready();
             }
         });
         Self {
@@ -91,10 +98,8 @@ impl Branches {
             .is_some_and(|requests| requests.send((Arc::clone(&self.stop), dirs)).is_ok());
     }
 
-    /// Takes completed reads and requests another batch without waiting.
-    pub fn refresh(&mut self, mut dirs: Vec<String>) -> bool {
-        dirs.sort_by_cached_key(|dir| dir.to_ascii_lowercase());
-        dirs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    /// Pick up completed reads immediately. Only the poll repeats a completed lookup.
+    pub fn refresh(&mut self, dirs: &[&str], poll: bool) -> bool {
         let tracked = |dir: &str| dirs.iter().any(|d| d.eq_ignore_ascii_case(dir));
         let before = self.entries.len();
         self.entries.retain(|(dir, _)| tracked(dir));
@@ -114,8 +119,12 @@ impl Branches {
                 self.entries = entries;
             }
         }
-        if !self.pending && !dirs.is_empty() {
-            self.request(dirs);
+        if !self.pending && !dirs.is_empty() && (poll || dirs.iter().any(|dir| !self.checked(dir)))
+        {
+            let mut requested: Vec<_> = dirs.iter().map(|dir| (*dir).to_owned()).collect();
+            requested.sort_by_cached_key(|dir| dir.to_ascii_lowercase());
+            requested.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            self.request(requested);
         }
         changed
     }
@@ -147,8 +156,344 @@ impl Drop for Branches {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiffCounts {
+    pub added: u64,
+    pub removed: u64,
+}
+
+// Limit repeated Git reads during bursts of saves or build output. A change after an
+// idle period starts a read immediately. The server poll retries unwatchable folders.
+const DIFF_DEBOUNCE: Duration = Duration::from_millis(150);
+const DIFF_RETRY: Duration = Duration::from_secs(1);
+const FAILED_RETRY: Duration = Duration::from_secs(5);
+
+struct DiffSnapshot {
+    started: Instant,
+    watches: Option<Vec<ChangeWatch>>,
+    result: Option<(String, DiffCounts)>,
+    changed_during_read: bool,
+}
+
+impl DiffSnapshot {
+    /// None means the filesystem could not be watched.
+    fn unchanged(&self) -> Option<bool> {
+        self.watches
+            .as_ref()
+            .map(|w| w.iter().all(ChangeWatch::unchanged))
+    }
+
+    fn counts(&self, branch: &str) -> Option<DiffCounts> {
+        let (name, counts) = self.result.as_ref()?;
+        (name == branch).then_some(*counts)
+    }
+}
+
+struct DiffRow {
+    dir: String,
+    branch: String,
+    shown: DiffCounts,
+    snapshot: Option<Arc<DiffSnapshot>>,
+    retry_at: Instant,
+    pending: Option<Arc<AtomicBool>>,
+}
+
+impl DiffRow {
+    fn next_read(&self, guarded: Option<bool>, opened: Instant, now: Instant) -> Option<Instant> {
+        let Some(last) = &self.snapshot else {
+            return Some(now);
+        };
+        let due = match guarded {
+            Some(true) => last.result.is_none() && now >= self.retry_at,
+            _ => {
+                last.started < opened
+                    || (guarded == Some(false) && !last.changed_during_read)
+                    || now >= self.retry_at
+            }
+        };
+        due.then(|| now.max(last.started + DIFF_DEBOUNCE))
+    }
+
+    fn finish(&mut self, snapshot: Arc<DiffSnapshot>, opened: Instant, now: Instant) -> bool {
+        self.pending = None;
+        let previous_race = self
+            .snapshot
+            .as_ref()
+            .filter(|last| last.changed_during_read && last.started >= opened);
+        self.retry_at = now
+            + if snapshot.changed_during_read && previous_race.is_none() {
+                Duration::ZERO
+            } else if snapshot.result.is_none() && !snapshot.changed_during_read {
+                FAILED_RETRY
+            } else {
+                DIFF_RETRY
+            };
+        let current = match snapshot.unchanged() {
+            Some(true) => true,
+            None => snapshot.started >= opened,
+            // A dev server can write ignored output throughout every read. Two
+            // independent observations can still confirm its live branch and totals.
+            Some(false) => {
+                snapshot.changed_during_read
+                    && previous_race.is_some_and(|last| {
+                        snapshot.started > last.started && snapshot.result == last.result
+                    })
+            }
+        };
+        let before = self.shown;
+        if current {
+            self.shown = snapshot.counts(&self.branch).unwrap_or_default();
+        }
+        self.snapshot = Some(snapshot);
+        self.shown != before
+    }
+}
+
+impl Drop for DiffRow {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.pending {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct DiffJob {
+    dir: String,
+    stop: Arc<AtomicBool>,
+    after: Instant,
+}
+
+impl DiffJob {
+    fn read(
+        &self,
+        roots: &mut HashMap<OsString, Weak<DiffSnapshot>>,
+        wake: &Wake,
+    ) -> Arc<DiffSnapshot> {
+        let started = Instant::now();
+        let deadline = started + TIMEOUT;
+        let mut snapshot = DiffSnapshot {
+            started,
+            watches: None,
+            result: None,
+            changed_during_read: false,
+        };
+        let dir = Path::new(&self.dir);
+        let Some(paths) = checkout_paths(dir, &self.stop, deadline) else {
+            return Arc::new(snapshot);
+        };
+        let root = &paths[0];
+        let key = root.as_os_str().to_ascii_lowercase();
+        if let Some(previous) = roots.get(&key).and_then(Weak::upgrade) {
+            let guarded = previous.unchanged();
+            // Rows requested together share one actual Git read, even during a burst of writes.
+            if (guarded == Some(true) && previous.result.is_some())
+                || previous.started >= self.after
+            {
+                return previous;
+            }
+        }
+
+        snapshot.watches = watch_checkout(&paths, wake);
+        // A nested project can gain its own checkout between discovery and arming.
+        if checkout_paths(dir, &self.stop, deadline).as_ref() == Some(&paths)
+            && let Some(counts) = read_diff(root, &self.stop, deadline)
+        {
+            snapshot.result =
+                read_branch(root, &self.stop, deadline).map(|branch| (branch, counts));
+        }
+        snapshot.changed_during_read = snapshot.unchanged() == Some(false);
+        let snapshot = Arc::new(snapshot);
+        if !self.stop.load(Ordering::Relaxed) {
+            roots.insert(key, Arc::downgrade(&snapshot));
+        }
+        snapshot
+    }
+}
+
+/// A linked worktree's index and shared refs can both live outside its working tree.
+fn watch_checkout(paths: &[PathBuf; 3], wake: &Wake) -> Option<Vec<ChangeWatch>> {
+    let mut paths = paths.each_ref();
+    paths.sort_by_key(|p| p.components().count());
+    let mut covered = Vec::<PathBuf>::new();
+    let mut parents = Vec::new();
+    let mut watches = Vec::new();
+    for path in paths {
+        let key = PathBuf::from(path.as_os_str().to_ascii_lowercase());
+        if !covered.iter().any(|parent| key.starts_with(parent)) {
+            // A subtree handle follows the old directory if it is renamed or replaced.
+            if let Some(parent) = path.parent() {
+                let parent_key = PathBuf::from(parent.as_os_str().to_ascii_lowercase());
+                if !parents.contains(&parent_key) {
+                    watches.push(ChangeWatch::new(parent, false, wake)?);
+                    parents.push(parent_key);
+                }
+            }
+            watches.push(ChangeWatch::new(path, true, wake)?);
+            covered.push(key);
+        }
+    }
+    Some(watches)
+}
+
+pub struct Diffs {
+    rows: Vec<DiffRow>,
+    opened: Instant,
+    requests: Option<Sender<Vec<DiffJob>>>,
+    results: Receiver<(Arc<AtomicBool>, Arc<DiffSnapshot>)>,
+    worker: JoinHandle<()>,
+}
+
+impl Diffs {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (requests, jobs) = mpsc::channel::<Vec<DiffJob>>();
+        let (results, receiver) = mpsc::channel();
+        let wake: Wake = Arc::new(wake);
+        let worker = thread::spawn(move || {
+            let mut roots = HashMap::<OsString, Weak<DiffSnapshot>>::new();
+            while let Ok(mut jobs) = jobs.recv() {
+                roots.retain(|_, entry| entry.strong_count() > 0);
+                jobs.sort_by_key(|job| job.after);
+                for job in jobs {
+                    thread::sleep(job.after.saturating_duration_since(Instant::now()));
+                    if job.stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let snapshot = job.read(&mut roots, &wake);
+                    if results.send((job.stop, snapshot)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+        });
+        Self {
+            rows: Vec::new(),
+            opened: Instant::now(),
+            requests: Some(requests),
+            results: receiver,
+            worker,
+        }
+    }
+
+    pub fn get(&self, dir: &str, branch: &str) -> Option<DiffCounts> {
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.dir.eq_ignore_ascii_case(dir))?;
+        (row.branch == branch && row.shown != DiffCounts::default()).then_some(row.shown)
+    }
+
+    pub fn refresh(&mut self, dirs: &[(&str, &str)], opening: bool) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        if opening {
+            self.opened = now;
+        }
+        while let Ok((stop, snapshot)) = self.results.try_recv() {
+            if let Some(row) = self.rows.iter_mut().find(|row| {
+                row.pending
+                    .as_ref()
+                    .is_some_and(|job| Arc::ptr_eq(job, &stop))
+            }) {
+                changed |= row.finish(snapshot, self.opened, now);
+            }
+        }
+        self.rows.retain_mut(|row| {
+            if let Some(&(_, branch)) = dirs
+                .iter()
+                .find(|(dir, _)| row.dir.eq_ignore_ascii_case(dir))
+            {
+                if row.branch == branch {
+                    return true;
+                }
+                // Git can see the new branch before the menu label catches up.
+                if let Some(counts) = row
+                    .snapshot
+                    .as_ref()
+                    .filter(|s| s.unchanged() == Some(true))
+                    .and_then(|s| s.counts(branch))
+                {
+                    changed |= row.shown != counts;
+                    row.shown = counts;
+                    branch.clone_into(&mut row.branch);
+                    return true;
+                }
+            }
+            changed |= row.shown != DiffCounts::default();
+            false
+        });
+        for &(dir, branch) in dirs {
+            if !self
+                .rows
+                .iter()
+                .any(|row| row.dir.eq_ignore_ascii_case(dir))
+            {
+                self.rows.push(DiffRow {
+                    dir: dir.to_owned(),
+                    branch: branch.to_owned(),
+                    shown: DiffCounts::default(),
+                    snapshot: None,
+                    retry_at: now,
+                    pending: None,
+                });
+            }
+        }
+
+        let mut jobs = Vec::new();
+        for row in &mut self.rows {
+            let guarded = row.snapshot.as_ref().and_then(|s| s.unchanged());
+            // A visible menu keeps its layout until the replacement is ready. A fresh
+            // opening must never borrow that old display when the worktree changed.
+            if opening && guarded != Some(true) {
+                changed |= std::mem::take(&mut row.shown) != DiffCounts::default();
+            }
+            if row.pending.is_none()
+                && let Some(after) = row.next_read(guarded, self.opened, now)
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                row.pending = Some(Arc::clone(&stop));
+                jobs.push(DiffJob {
+                    dir: row.dir.clone(),
+                    stop,
+                    after,
+                });
+            }
+        }
+        if !jobs.is_empty()
+            && self
+                .requests
+                .as_ref()
+                .is_none_or(|tx| tx.send(jobs).is_err())
+        {
+            for row in &mut self.rows {
+                if row.pending.take().is_some() {
+                    changed |= std::mem::take(&mut row.shown) != DiffCounts::default();
+                    row.snapshot = None;
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for Diffs {
+    fn drop(&mut self) {
+        self.rows.clear();
+        self.requests.take();
+        // A stalled share can be inside a synchronous directory open during shutdown.
+        let thread = self.worker.as_raw_handle();
+        unsafe {
+            CancelSynchronousIo(thread);
+            WaitForSingleObject(thread, TIMEOUT.as_millis() as u32);
+        }
+    }
+}
+
 fn read(dir: &str, stop: &AtomicBool) -> Option<String> {
-    let deadline = Instant::now() + TIMEOUT;
+    read_branch(Path::new(dir), stop, Instant::now() + TIMEOUT)
+}
+
+fn read_branch(dir: &Path, stop: &AtomicBool, deadline: Instant) -> Option<String> {
     let run = |args: &[&str]| {
         let (status, bytes) = output(git(dir).args(args), stop, deadline)?;
         Some((status, String::from_utf8(bytes).ok()?))
@@ -182,19 +527,89 @@ fn read(dir: &str, stop: &AtomicBool) -> Option<String> {
 
 /// The root of this checkout, including when it is a linked Git worktree.
 pub fn worktree_root(dir: &Path) -> Option<PathBuf> {
-    let (status, bytes) = output(
-        git(dir).args(["rev-parse", "--show-toplevel"]),
+    git_paths(
+        dir,
+        &["--show-toplevel"],
         &AtomicBool::new(false),
         Instant::now() + TIMEOUT,
-    )?;
+    )?
+    .pop()
+}
+
+fn checkout_paths(dir: &Path, stop: &AtomicBool, deadline: Instant) -> Option<[PathBuf; 3]> {
+    git_paths(
+        dir,
+        &[
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+        stop,
+        deadline,
+    )?
+    .try_into()
+    .ok()
+}
+
+fn git_paths(
+    dir: &Path,
+    args: &[&str],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Option<Vec<PathBuf>> {
+    let (status, bytes) = output(git(dir).arg("rev-parse").args(args), stop, deadline)?;
     if !status.success() {
         return None;
     }
-    let path = std::str::from_utf8(&bytes)
+    let paths: Vec<_> = std::str::from_utf8(&bytes)
         .ok()?
-        .trim_end_matches(['\r', '\n']);
-    let root = PathBuf::from(path);
-    root.is_absolute().then_some(root)
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    paths.iter().all(|p| p.is_absolute()).then_some(paths)
+}
+
+fn read_diff(root: &Path, stop: &AtomicBool, deadline: Instant) -> Option<DiffCounts> {
+    let (status, bytes) = output(
+        git(root).env("LC_ALL", "C").args([
+            "--no-optional-locks",
+            "--no-lazy-fetch",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "diff",
+            "--shortstat",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "HEAD",
+            "--",
+        ]),
+        stop,
+        deadline,
+    )?;
+    if !status.success() {
+        // An unborn branch stays count-free until its first commit changes the watch.
+        let (head, _) = output(
+            git(root).args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+            stop,
+            deadline,
+        )?;
+        return (head.code() == Some(1)).then(DiffCounts::default);
+    }
+    let mut counts = DiffCounts::default();
+    for field in std::str::from_utf8(&bytes).ok()?.split(',').skip(1) {
+        let (number, unit) = field.trim().split_once(' ')?;
+        if unit.ends_with("(+)") {
+            counts.added = number.parse().ok()?;
+        } else if unit.ends_with("(-)") {
+            counts.removed = number.parse().ok()?;
+        } else {
+            return None;
+        }
+    }
+    Some(counts)
 }
 
 fn git(dir: impl AsRef<OsStr>) -> Command {
@@ -398,17 +813,19 @@ mod tests {
     #[test]
     fn refreshes_branches_and_discards_removed_folders() {
         let repo = Repo::new();
-        let mut branches = Branches::new();
-        let dirs = vec![repo.dir(), repo.dir().to_ascii_uppercase()];
+        let mut branches = Branches::new(|| {});
+        let dir = repo.dir();
+        let uppercase = dir.to_ascii_uppercase();
+        let dirs = [dir.as_str(), uppercase.as_str()];
         let wait = |branches: &mut Branches, expected: Option<&str>| {
             let started = Instant::now();
-            while branches.get(&repo.dir()) != expected {
-                branches.refresh(dirs.clone());
+            while branches.get(&dir) != expected {
+                branches.refresh(&dirs, true);
                 assert!(started.elapsed() < Duration::from_secs(10));
                 thread::sleep(POLL);
             }
         };
-        assert!(!branches.checked(&repo.dir()));
+        assert!(!branches.checked(&dir));
         wait(&mut branches, Some("main"));
         repo.git(&["symbolic-ref", "HEAD", "refs/heads/feature/menu"]);
         wait(&mut branches, Some("feature/menu"));
@@ -416,19 +833,179 @@ mod tests {
         let backup = repo.0.join(".git/HEAD.before");
         fs::rename(&head, &backup).unwrap();
         wait(&mut branches, None);
-        assert!(branches.checked(&repo.dir()));
+        assert!(branches.checked(&dir));
         fs::rename(&backup, &head).unwrap();
         wait(&mut branches, Some("feature/menu"));
-        assert!(branches.refresh(Vec::new()));
-        assert_eq!(branches.get(&repo.dir()), None);
-        assert!(!branches.checked(&repo.dir()));
+        assert!(branches.refresh(&[], true));
+        assert_eq!(branches.get(&dir), None);
+        assert!(!branches.checked(&dir));
         // A result already in flight must not restore a removed folder.
         while branches.pending {
-            branches.refresh(Vec::new());
+            branches.refresh(&[], true);
             thread::sleep(POLL);
         }
-        assert_eq!(branches.get(&repo.dir()), None);
-        assert!(!branches.checked(&repo.dir()));
+        assert_eq!(branches.get(&dir), None);
+        assert!(!branches.checked(&dir));
+    }
+
+    #[test]
+    fn counts_net_lines_from_head_for_tracked_files() {
+        let repo = Repo::new();
+        let stop = AtomicBool::new(false);
+        let counts =
+            || read_diff(&repo.0, &stop, Instant::now() + TIMEOUT).map(|c| (c.added, c.removed));
+        let tracked = repo.0.join("tracked.txt");
+        let new = repo.0.join("new.txt");
+        fs::write(&tracked, "keep\nremove\n").unwrap();
+        repo.git(&["add", "tracked.txt"]);
+        assert_eq!(counts(), Some((0, 0))); // No first commit.
+        repo.git(&["commit", "-m", "initial"]);
+
+        fs::write(&tracked, "keep\nstaged\nextra\n").unwrap();
+        repo.git(&["add", "tracked.txt"]);
+        fs::write(&tracked, "keep\nremove\n").unwrap();
+        fs::write(&new, "first\nsecond\n").unwrap();
+        assert_eq!(counts(), Some((0, 0))); // The staged edit was undone on disk.
+        fs::write(&tracked, "keep\n").unwrap();
+        assert_eq!(counts(), Some((0, 1)));
+        repo.git(&["add", "new.txt"]);
+        fs::write(&new, "first\nsecond\nthird\n").unwrap();
+        assert_eq!(counts(), Some((3, 1)));
+
+        repo.git(&["commit", "-am", "all"]);
+        assert_eq!(counts(), Some((0, 0)));
+        repo.git(&["mv", "new.txt", "renamed.txt"]);
+        fs::write(repo.0.join("binary.dat"), [0, 1, 2, 3]).unwrap();
+        repo.git(&["add", "binary.dat"]);
+        assert_eq!(counts(), Some((0, 0)));
+    }
+
+    #[test]
+    fn keeps_worktree_counts_ready_for_current_menu_rows() {
+        let repo = Repo::new();
+        repo.git(&["commit", "--allow-empty", "-m", "initial"]);
+        let tree = repo.0.join("linked");
+        let linked = tree.to_str().unwrap();
+        repo.git(&["worktree", "add", "-b", "topic", linked]);
+        let nested = tree.join("preview");
+        fs::create_dir(&nested).unwrap();
+        let nested = nested.to_str().unwrap();
+        let file = tree.join("source.txt");
+        fs::write(&file, "one\n").unwrap();
+        repo.git(&["-C", linked, "add", "source.txt"]);
+        let mut diffs = Diffs::new(|| {});
+        let additions = |added| DiffCounts { added, removed: 0 };
+        let wait = |diffs: &mut Diffs, dirs: &[(&str, &str)], branch: &str, added: Option<u64>| {
+            let started = Instant::now();
+            loop {
+                diffs.refresh(dirs, false);
+                let wanted = added.map(additions);
+                if diffs.get(linked, branch) == wanted
+                    && diffs.rows.iter().all(|r| r.pending.is_none())
+                {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10));
+                thread::sleep(POLL);
+            }
+        };
+        let dir = repo.dir();
+        let uppercase = nested.to_ascii_uppercase();
+        let dirs = [
+            (dir.as_str(), "main"),
+            (linked, "topic"),
+            (nested, "topic"),
+            (&uppercase, "topic"),
+        ];
+        wait(&mut diffs, &dirs, "topic", Some(1));
+        diffs.refresh(&dirs, true);
+        assert_eq!(diffs.get(linked, "topic"), Some(additions(1)));
+        assert_eq!(diffs.get(nested, "topic"), diffs.get(linked, "topic"));
+        assert_eq!(diffs.get(&repo.dir(), "main"), None);
+
+        repo.git(&["-C", linked, "switch", "-c", "next"]);
+        fs::write(&file, "one\ntwo\n").unwrap();
+        // The diff reader can finish a checkout change before the branch label catches up.
+        wait(&mut diffs, &dirs, "topic", None);
+        let dirs = [(linked, "next")];
+        assert!(diffs.refresh(&dirs, true));
+        assert_eq!(diffs.get(nested, "topic"), None);
+        assert_eq!(diffs.get(linked, "topic"), None);
+        assert_eq!(diffs.get(linked, "next"), Some(additions(2)));
+
+        fs::write(file, "one\ntwo\nthree\n").unwrap();
+        // The menu can still have the old branch label for a folder in the same worktree.
+        let dirs = [(linked, "next"), (nested, "topic")];
+        diffs.refresh(&dirs, false);
+        diffs.refresh(&dirs, true);
+        assert_ne!(diffs.get(linked, "next"), Some(additions(2)));
+        wait(&mut diffs, &dirs, "next", Some(3));
+        diffs.refresh(&dirs, true);
+        assert_eq!(diffs.get(linked, "next"), Some(additions(3)));
+        assert_eq!(diffs.get(nested, "topic"), None);
+        // A commit in a linked worktree changes Git files outside the working tree.
+        repo.git(&["-C", linked, "commit", "-am", "all"]);
+        wait(&mut diffs, &dirs, "next", None);
+    }
+
+    #[test]
+    fn live_counts_settle_when_ignored_output_changes_during_every_diff() {
+        let repo = Repo::new();
+        let noise = repo.0.join("noise.txt");
+        let source = repo.0.join("source.txt");
+        fs::write(&noise, "base\n").unwrap();
+        fs::write(&source, "base\n").unwrap();
+        fs::write(repo.0.join(".gitattributes"), "noise.txt filter=churn\n").unwrap();
+        fs::write(repo.0.join(".gitignore"), "ignored.log\n").unwrap();
+        // Leave tracked text intact and trigger an actual worktree notification inside Git.
+        repo.git(&[
+            "config",
+            "filter.churn.clean",
+            "echo tick >> ignored.log && cat",
+        ]);
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "initial"]);
+        fs::write(noise, "base\nlog source\n").unwrap();
+        fs::write(source, "base\none\ntwo\n").unwrap();
+
+        let dir = repo.dir();
+        let dirs = [(dir.as_str(), "main")];
+        let mut diffs = Diffs::new(|| {});
+        let next = |diffs: &mut Diffs, after: Instant| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                diffs.refresh(&dirs, false);
+                if let Some(read) = &diffs.rows[0].snapshot
+                    && read.started > after
+                {
+                    assert!(read.changed_during_read);
+                    return read.started;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(POLL);
+            }
+        };
+        let added = |diffs: &Diffs| diffs.get(&dir, "main").map(|counts| counts.added);
+        let opened = Instant::now();
+        diffs.refresh(&dirs, true);
+        let first = next(&mut diffs, opened);
+        assert_eq!(added(&diffs), None);
+        let second = next(&mut diffs, first);
+        assert_eq!(added(&diffs), Some(3));
+
+        repo.git(&["commit", "-m", "save source", "--", "source.txt"]);
+        let third = next(&mut diffs, second);
+        assert_eq!(added(&diffs), Some(3));
+        next(&mut diffs, third);
+        assert_eq!(added(&diffs), Some(1));
+
+        let reopened = Instant::now();
+        diffs.refresh(&dirs, true);
+        assert_eq!(added(&diffs), None);
+        let first = next(&mut diffs, reopened);
+        assert_eq!(added(&diffs), None);
+        next(&mut diffs, first);
+        assert_eq!(added(&diffs), Some(1));
     }
 
     #[test]

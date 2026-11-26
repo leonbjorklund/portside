@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Server menu rows · Portside</title>
+  <link rel="icon" href="../../assets/portside.ico">
+  <link rel="stylesheet" href="canvas.css">
+  <link rel="stylesheet" href="row-layouts.css">
+</head>
+<body class="row-board">
+  <main>
+    <a class="back-link" href="index.html?example=mixed">← Portside canvas</a>
+    <header class="board-heading">
+      <h1>Server menu rows</h1>
+      <label class="diff-control"><input id="diff" type="checkbox"> Show sample diff counts</label>
+    </header>
+    <div class="artboards">
+      <figure data-layout="original">
+        <figcaption>Original <span>26 px rows</span></figcaption>
+        <iframe title="Original server menu"></iframe>
+      </figure>
+      <figure data-layout="taller">
+        <figcaption>Taller single line <span>28 px rows</span></figcaption>
+        <iframe title="Server menu with taller single-line rows"></iframe>
+      </figure>
+      <figure data-layout="stacked">
+        <figcaption>Branch below <span>44 px rows</span></figcaption>
+        <iframe title="Server menu with branches on a second line"></iframe>
+      </figure>
+    </div>
+    <nav class="comparison" aria-label="Choose a comparison">
+      <button id="previous" type="button" aria-label="Previous comparison">←</button>
+      <output id="comparison-name" aria-live="polite">All layouts</output>
+      <button id="next" type="button" aria-label="Next comparison">→</button>
+    </nav>
+  </main>
+  <script>
+    const url = new URL(location.href);
+    const diff = document.querySelector('#diff');
+    const figures = document.querySelectorAll('figure[data-layout]');
+    const views = [
+      ['all', 'All layouts'],
+      ['taller', 'Original + taller single line'],
+      ['stacked', 'Original + branch below'],
+    ];
+    let index = Math.max(0, views.findIndex(([key]) => key === url.searchParams.get('variant')));
+    diff.checked = url.searchParams.get('diff') === 'sample';
+
+    function showComparison() {
+      const [key, name] = views[index];
+      for (const figure of figures) {
+        const layout = figure.dataset.layout;
+        figure.hidden = key !== 'all' && layout !== 'original' && layout !== key;
+        const scene = new URL('index.html?example=mixed', url);
+        scene.searchParams.set('row-layout', layout);
+        if (diff.checked && layout !== 'original') scene.searchParams.set('diff', 'sample');
+        const frame = figure.querySelector('iframe');
+        if (frame.src !== scene.href) frame.src = scene.href;
+      }
+      document.querySelector('#comparison-name').textContent = name;
+    }
+
+    function update() {
+      if (index) url.searchParams.set('variant', views[index][0]);
+      else url.searchParams.delete('variant');
+      if (diff.checked) url.searchParams.set('diff', 'sample');
+      else url.searchParams.delete('diff');
+      history.replaceState(null, '', url);
+      showComparison();
+    }
+
+    function cycle(step) {
+      index = (index + step + views.length) % views.length;
+      update();
+    }
+    document.querySelector('#previous').addEventListener('click', () => cycle(-1));
+    document.querySelector('#next').addEventListener('click', () => cycle(1));
+    document.addEventListener('keydown', event => {
+      if (event.target === diff || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      cycle(event.key === 'ArrowLeft' ? -1 : 1);
+    });
+    diff.addEventListener('change', update);
+    showComparison();
+  </script>
+</body>
+</html>
