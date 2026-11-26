@@ -89,8 +89,8 @@ pub mod menu {
     pub const HIDE_DELAY_MS: u32 = 500;
     pub const PAD: f32 = 5.0;
     pub const BORDER: f32 = 1.0;
-    /// The 16-DIP text line with 5 DIPs above and below.
-    pub const ROW_H: f32 = 26.0;
+    /// The 16-DIP text line with 6 DIPs above and below.
+    pub const ROW_H: f32 = 28.0;
     pub const ROW_PAD_X: f32 = 8.0;
     pub const ROW_GAP: f32 = 1.0;
     pub const ROW_RADIUS: f32 = 4.0;

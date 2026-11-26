@@ -51,7 +51,7 @@ Opening Portside from Windows Start opens the same eligible server menu and focu
 
 Hovering opens the menu without taking keyboard focus. When the taskbar gains focus, a hover-open menu stays visible and clickable.
 
-Both menu views use the strip label’s 4-DIP corner radius (`HIT_RADIUS`) and 5 DIPs of padding (`PAD`) inside the border. Each 26-DIP row (`ROW_H`) centers 13-DIP text (`MENU_SIZE`) with 5 DIPs above and below the text line and 8 DIPs on each side (`ROW_PAD_X`).
+Both menu views use the strip label’s 4-DIP corner radius (`HIT_RADIUS`) and 5 DIPs of padding (`PAD`) inside the border. Each 28-DIP row (`ROW_H`) centers 13-DIP text (`MENU_SIZE`) with 6 DIPs above and below the text line and 8 DIPs on each side (`ROW_PAD_X`).
 
 - **Row styles:** name left, port right, at `MENU_SIZE`. A running row's name and port are `TEXT`. A stopped row's are `STOPPED`, and it shows its last port. A row that isn't a default is italic.
 - **Branch:** each running, stopped or starting entry shows its folder's current Git branch after the project name, separated by ` · `, for example `Portal.Frontend · scheduler-prep`. Running entries use their launch folder; other entries use their saved folder. The port stays right-aligned, with `NAME_TO_PORT_MIN` separating it from the combined label. The branch and separator use the italic face at `MENU_SIZE` and the row's color: `TEXT` while running, `STOPPED` while stopped or starting. Both menu views fit the full label, including past runs in the toggle view; the taskbar strip stays name-and-port only.

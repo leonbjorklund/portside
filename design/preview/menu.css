@@ -1,7 +1,7 @@
 /* Portside's lengths are DIPs. The canvas scales the whole strip and panel together. */
 .ps-menu {
   --ps-menu-font-size: 13px;
-  --ps-row-height: 26px;
+  --ps-row-height: 28px;
   --ps-row-pad-x: 8px;
   --ps-menu-text: #f1f3f4;
   --ps-menu-dim: #9c9c9c;
