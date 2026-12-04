@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt::Write,
-    mem::{take, zeroed},
+    mem::zeroed,
     ops::Range,
     path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
@@ -255,6 +255,12 @@ fn menu_dirs(projects: &Projects) -> impl Iterator<Item = &str> {
         .map(|project| project.launch.dir.as_str())
 }
 
+fn starting_in(starts: &[Starting], dir: &str) -> bool {
+    starts
+        .iter()
+        .any(|start| start.launch.dir.eq_ignore_ascii_case(dir))
+}
+
 pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let renderer = Renderer::new()?;
@@ -321,7 +327,7 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
         host: None,
     }));
     with(|state| {
-        let servers = state.scanner.scan();
+        let (servers, _) = state.scanner.scan(&mut state.starting);
         state.apply(servers);
         state.try_menu_request();
         // A slow past run must not hold up the first server-menu counts.
@@ -534,20 +540,15 @@ impl State {
                 }
             }
         }
-        let servers = self.scanner.scan();
         let starting = self.starting.len();
-        let mut started = Vec::new();
-        for start in take(&mut self.starting) {
-            match start.launch.find_server(&servers, start.port) {
-                Some(index) => started.push(index), // the handle closes, the server runs on
-                None if start.expired() => start.end(),
-                None => self.starting.push(start),
-            }
+        let (servers, started) = self.scanner.scan(&mut self.starting);
+        for &index in &started {
+            self.projects.started(&servers[index]);
         }
         if let Some(&last) = started.last() {
             self.chosen = Some(servers[last].clone());
         }
-        if servers != self.servers {
+        if servers != self.servers || !started.is_empty() {
             self.apply(servers);
         } else if self.starting.len() != starting {
             self.sync_controls();
@@ -577,7 +578,8 @@ impl State {
         let kept = index(self.chosen.as_ref()).or_else(|| index(self.servers.get(self.current)));
         self.current = kept.unwrap_or(self.current.min(servers.len().saturating_sub(1)));
         self.servers = servers;
-        self.projects.observe(&self.servers);
+        self.projects
+            .observe(&self.servers, |dir| starting_in(&self.starting, dir));
         self.relayout();
         self.fit();
         if self.menu_open() {
@@ -878,7 +880,10 @@ impl State {
                 zone @ (Zone::Action | Zone::Clear),
             ) => {
                 if zone == Zone::Action {
-                    self.projects.toggle_default(p, server, &self.servers);
+                    self.projects
+                        .toggle_default(p, server, &self.servers, |dir| {
+                            starting_in(&self.starting, dir)
+                        });
                 } else if self.can_clear(Some(p)) {
                     self.projects.remove_past(p);
                 }
@@ -1474,10 +1479,7 @@ impl State {
     }
 
     fn is_starting(&self, project: usize) -> bool {
-        let dir = &self.projects.list()[project].launch.dir;
-        self.starting
-            .iter()
-            .any(|start| start.launch.dir.eq_ignore_ascii_case(dir))
+        starting_in(&self.starting, &self.projects.list()[project].launch.dir)
     }
 
     fn can_clear(&self, project: Option<usize>) -> bool {

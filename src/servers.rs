@@ -42,7 +42,7 @@ use windows_sys::{
                 SetStdHandle,
             },
             Diagnostics::Debug::ReadProcessMemory,
-            JobObjects::{CreateJobObjectW, TerminateJobObject},
+            JobObjects::{CreateJobObjectW, IsProcessInJob, TerminateJobObject},
             Threading::{
                 CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
                 DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
@@ -88,20 +88,10 @@ impl Launch {
     /// Prefer the saved port, then the first matching command on another port.
     /// A nested endpoint and its outer server can share the same launcher.
     pub fn find_server(&self, servers: &[Server], port: u16) -> Option<usize> {
-        let mut moved = None;
-        for (index, server) in servers.iter().enumerate() {
-            let Some(own) = &server.launch else { continue };
-            if !own.dir.eq_ignore_ascii_case(&self.dir) {
-                continue;
-            }
-            if server.port == port {
-                return Some(index);
-            }
-            if own.exe == self.exe && own.args == self.args && own.nested == self.nested {
-                moved.get_or_insert(index);
-            }
-        }
-        moved
+        servers
+            .iter()
+            .position(|s| s.port == port && s.in_folder(&self.dir))
+            .or_else(|| servers.iter().position(|s| s.runs(self)))
     }
 }
 
@@ -134,6 +124,15 @@ impl Server {
             .is_some_and(|launch| launch.dir.eq_ignore_ascii_case(dir))
     }
 
+    fn runs(&self, launch: &Launch) -> bool {
+        self.launch.as_ref().is_some_and(|own| {
+            own.dir.eq_ignore_ascii_case(&launch.dir)
+                && own.exe == launch.exe
+                && own.args == launch.args
+                && own.nested == launch.nested
+        })
+    }
+
     pub fn url(&self, shared: bool) -> String {
         if !shared && (self.address.is_ipv6() || self.address.is_unspecified()) {
             return format!("http://localhost:{}", self.port);
@@ -147,36 +146,46 @@ impl Server {
     }
 }
 
-/// Remembers each (pid, port) pair's lookup, so a poll only opens new processes.
+/// Remembers each (pid, port) pair's lookup and any confirmed saved launch.
 #[derive(Default)]
 pub struct Scanner {
     known: HashMap<(u32, u16), Option<Server>>,
 }
 
 impl Scanner {
-    pub fn scan(&mut self) -> Vec<Server> {
+    /// Returns the rows and the row to open for each completed start, in click order.
+    pub fn scan(&mut self, starting: &mut Vec<Starting>) -> (Vec<Server>, Vec<usize>) {
         let listeners = listeners();
         self.known
             .retain(|&(pid, port), _| listeners.iter().any(|l| (l.0, l.1) == (pid, port)));
-        let mut servers: Vec<Server> = listeners
-            .iter()
-            .filter_map(|&(pid, port, address)| {
-                let known = self.known.entry((pid, port)).or_insert_with(|| {
-                    let (name, launch) = project(pid, &listeners)?;
-                    Some(Server {
-                        port,
-                        name,
-                        address,
-                        launch,
-                        pid,
-                    })
-                });
+        for &(pid, port, address) in &listeners {
+            let known = self.known.entry((pid, port)).or_insert_with(|| {
+                let (name, launch) = project(pid, &listeners)?;
                 Some(Server {
+                    port,
+                    name,
                     address,
-                    ..known.clone()?
+                    launch,
+                    pid,
                 })
-            })
-            .collect();
+            });
+            if let Some(server) = known {
+                server.address = address;
+            }
+        }
+
+        let mut completed = Vec::new();
+        for start in std::mem::take(starting) {
+            if let Some(port) = start.attach(self.known.values_mut().flatten()) {
+                completed.push((start.launch.dir, port));
+            } else if start.since.elapsed() >= START_TIMEOUT {
+                start.end();
+            } else {
+                starting.push(start);
+            }
+        }
+
+        let mut servers: Vec<_> = self.known.values().flatten().cloned().collect();
         servers.sort();
         // A different folder with the same display name can sort between
         // the IPv4 and IPv6 entries. Keep the first address of each project.
@@ -191,17 +200,23 @@ impl Scanner {
                 rows.push(server);
             }
         }
-        rows
+        let started = completed
+            .into_iter()
+            .map(|(dir, port)| {
+                rows.iter()
+                    .position(|row| row.port == port && row.in_folder(&dir))
+                    .expect("a confirmed listener has a row in this scan")
+            })
+            .collect();
+        (rows, started)
     }
 
     /// Stops a server from the last scan, each of its processes on its own
     /// thread: one project can listen on IPv4 and IPv6 from two.
     pub fn stop(&self, server: &Server) {
-        for (&(pid, port), known) in &self.known {
-            if known
-                .as_ref()
-                .is_some_and(|entry| entry.same_endpoint(server))
-            {
+        for entry in self.known.values().flatten() {
+            if entry.same_endpoint(server) {
+                let (pid, port) = (entry.pid, entry.port);
                 thread::spawn(move || stop_process(pid, port));
             }
         }
@@ -211,19 +226,46 @@ impl Scanner {
 /// A saved command that has not listened yet.
 pub struct Starting {
     pub launch: Launch,
-    pub port: u16,
+    port: u16,
     /// Closing the job leaves its processes running; only a timeout ends them.
     job: OwnedHandle,
     since: Instant,
 }
 
 impl Starting {
-    pub fn expired(&self) -> bool {
-        self.since.elapsed() >= START_TIMEOUT
+    /// Attach only this job's expected endpoint, or a uniquely recognized moved one.
+    fn attach<'a>(&self, servers: impl IntoIterator<Item = &'a mut Server>) -> Option<u16> {
+        let mut candidates: Vec<_> = servers
+            .into_iter()
+            .filter(|s| s.port == self.port || s.runs(&self.launch))
+            .filter(|s| self.owns(s.pid))
+            .collect();
+        if candidates.iter().any(|s| s.port == self.port) {
+            candidates.retain(|s| s.port == self.port);
+        }
+        let (first, rest) = candidates.split_first()?;
+        if rest.iter().any(|s| !s.same_endpoint(first)) {
+            return None;
+        }
+        let port = first.port;
+        for server in candidates {
+            server.name = self.launch.name().to_owned();
+            server.launch = Some(self.launch.clone());
+        }
+        Some(port)
+    }
+
+    fn owns(&self, pid: u32) -> bool {
+        let Some(process) = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            return false;
+        };
+        let mut member = 0;
+        let queried = unsafe { IsProcessInJob(process.0, self.job.as_raw_handle(), &mut member) };
+        queried != 0 && member != 0
     }
 
     /// The job retains every descendant even after its launcher has exited.
-    pub fn end(self) {
+    fn end(self) {
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
 }
@@ -753,6 +795,16 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    fn server(pid: u32, port: u16, launch: Launch) -> Server {
+        Server {
+            pid,
+            port,
+            address: Ipv4Addr::LOCALHOST.into(),
+            name: launch.name().into(),
+            launch: Some(launch),
+        }
+    }
+
     fn process(pid: u32, parent: u32, dir: &str, exe: &str, args: &str) -> (u32, ProcessInfo) {
         (
             pid,
@@ -814,13 +866,7 @@ mod tests {
         assert_eq!(saved.exe, node);
         assert_eq!(saved.args, runner);
         assert!(!saved.nested);
-        let running = Server {
-            port: 4177,
-            pid: 1,
-            name: saved.name().into(),
-            address: Ipv4Addr::LOCALHOST.into(),
-            launch: Some(saved.clone()),
-        };
+        let running = server(1, 4177, saved.clone());
         assert_eq!(saved.find_server(&[running], 4176), Some(0));
     }
 
@@ -993,13 +1039,7 @@ mod tests {
         assert!(!tina_launch.nested);
         assert_eq!(astro_launch.args, runner);
         assert!(astro_launch.nested);
-        let tina = Server {
-            port: 4001,
-            pid: 1,
-            name: "site".into(),
-            address: Ipv4Addr::LOCALHOST.into(),
-            launch: Some(tina_launch),
-        };
+        let tina = server(1, 4001, tina_launch);
         assert_eq!(astro_launch.find_server(&[tina], 4321), None);
     }
 
@@ -1094,16 +1134,14 @@ mod tests {
             scanner.known.insert(
                 (child.0.id(), port),
                 Some(Server {
-                    port,
-                    pid: child.0.id(),
-                    name: launch.name().into(),
                     address: ip.parse().unwrap(),
-                    launch: Some(launch),
+                    ..server(child.0.id(), port, launch)
                 }),
             );
         }
         let rows: Vec<_> = scanner
-            .scan()
+            .scan(&mut Vec::new())
+            .0
             .into_iter()
             .filter(|s| s.port == port && (s.in_folder(selected_dir) || s.in_folder(other_dir)))
             .collect();
@@ -1155,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_keep_descendants_alive_until_a_timeout() {
+    fn starts_recognize_descendants_after_launcher_exit_and_end_them_on_timeout() {
         use std::{fs, path::PathBuf, time::SystemTime};
         use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
 
@@ -1197,9 +1235,11 @@ mod tests {
                 starting: None,
                 child: None,
             };
-            fs::write(fixture.dir.join("launcher.ps1"), r#"param([string]$Value)
+            let unrelated = TcpListener::bind("127.0.0.2:0").unwrap();
+            let port = unrelated.local_addr().unwrap().port();
+            fs::write(fixture.dir.join("launcher.ps1"), r#"param([string]$Value, [int]$Port)
 $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\powershell.exe")
-$info.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
+$info.Arguments = '-NoProfile -NonInteractive -Command "$s=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{0}); $s.Start(); Start-Sleep -Seconds 60"' -f $Port
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $child = [Diagnostics.Process]::Start($info)
@@ -1208,19 +1248,28 @@ while (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'exit'))) { Start-Sleep
 "#).unwrap();
             let launch = Launch {
                 dir: fixture.dir.to_str().unwrap().into(),
-                exe: env::var("SystemRoot").unwrap() + r"\System32\WindowsPowerShell\v1.0\powershell.exe",
-                args: r#"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "launcher.ps1" "two words""#.into(),
+                exe: env::var("SystemRoot").unwrap()
+                    + r"\System32\WindowsPowerShell\v1.0\powershell.exe",
+                args: format!(
+                    r#"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "launcher.ps1" "two words" {port}"#
+                ),
                 nested: false,
             };
-            fixture.starting = Some(start(&launch, 8001).expect("fixture must start"));
+            fixture.starting = Some(start(&launch, port).expect("fixture must start"));
             let deadline = Instant::now() + Duration::from_secs(10);
             let ready = loop {
                 if let Ok(text) = fs::read_to_string(fixture.dir.join("ready"))
                     && text.ends_with('\n')
+                    && listeners()
+                        .iter()
+                        .any(|&(_, p, ip)| p == port && ip == Ipv4Addr::LOCALHOST)
                 {
                     break text;
                 }
-                assert!(Instant::now() < deadline, "launcher must report its child");
+                assert!(
+                    Instant::now() < deadline,
+                    "launcher and listener must be ready"
+                );
                 thread::sleep(Duration::from_millis(10));
             };
             let mut lines = ready.lines();
@@ -1230,13 +1279,9 @@ while (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'exit'))) { Start-Sleep
                 .split_whitespace()
                 .map(|pid| pid.parse().unwrap());
             let parent = Process::open(pids.next().unwrap(), PROCESS_SYNCHRONIZE).unwrap();
-            fixture.child = Some(
-                Process::open(
-                    pids.next().unwrap(),
-                    PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-                )
-                .unwrap(),
-            );
+            let child_pid = pids.next().unwrap();
+            fixture.child =
+                Some(Process::open(child_pid, PROCESS_SYNCHRONIZE | PROCESS_TERMINATE).unwrap());
             assert_eq!(lines.next(), Some("two words"));
             assert_eq!(
                 lines.next(),
@@ -1255,9 +1300,44 @@ while (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'exit'))) { Start-Sleep
                 starting.end();
                 assert_eq!(unsafe { WaitForSingleObject(child.0, 5000) }, WAIT_OBJECT_0);
             } else {
-                drop(starting);
+                check_saved_listener(starting, child_pid);
                 assert_eq!(unsafe { WaitForSingleObject(child.0, 200) }, WAIT_TIMEOUT);
             }
+        }
+    }
+
+    fn check_saved_listener(start: Starting, child_pid: u32) {
+        let port = start.port;
+        let saved = start.launch.clone();
+        let mut unrelated = server(std::process::id(), port, saved.clone());
+        assert_eq!(start.attach([&mut unrelated]), None);
+
+        let moved_port = port - 1;
+        let mut moved = server(child_pid, moved_port, saved.clone());
+        let mut sibling = server(child_pid, port - 2, saved.clone());
+        assert_eq!(start.attach([&mut moved, &mut sibling]), None);
+        sibling.launch.as_mut().unwrap().nested = !saved.nested;
+        assert_eq!(start.attach([&mut sibling]), None);
+        assert_eq!(start.attach([&mut sibling, &mut moved]), Some(moved_port));
+
+        let mut scanner = Scanner::default();
+        let preview = Launch {
+            dir: format!(r"{}\preview", saved.dir),
+            ..saved.clone()
+        };
+        // PowerShell is our fixture listener. Seed the metadata a Vite worker would report.
+        scanner
+            .known
+            .insert((child_pid, port), Some(server(child_pid, port, preview)));
+        let expected = server(child_pid, port, saved);
+        let mut pending = vec![start];
+        for first in [true, false] {
+            let (rows, completed) = scanner.scan(&mut pending);
+            let matched = rows
+                .iter()
+                .position(|row| row == &expected)
+                .expect("saved row must stay running");
+            assert_eq!(completed, if first { vec![matched] } else { vec![] });
         }
     }
 }

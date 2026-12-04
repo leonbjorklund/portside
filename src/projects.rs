@@ -57,8 +57,16 @@ impl Projects {
         self.list.partition_point(|project| project.default)
     }
 
-    /// Records new projects and matches every project to a server from `servers`.
-    pub fn observe(&mut self, servers: &[Server]) {
+    pub fn started(&mut self, server: &Server) {
+        for project in &mut self.list {
+            if server.in_folder(&project.launch.dir) {
+                project.port = server.port;
+            }
+        }
+    }
+
+    /// Records new projects. A pending launch waits for the scanner's confirmed row.
+    pub fn observe(&mut self, servers: &[Server], is_starting: impl Fn(&str) -> bool) {
         let split = self.split();
         for server in servers {
             let Some(launch) = &server.launch else {
@@ -81,6 +89,10 @@ impl Projects {
                 launch,
                 server,
             } = &mut self.list[i];
+            if is_starting(&launch.dir) {
+                *server = None;
+                continue;
+            }
             let found = if *default {
                 launch.find_server(servers, *port)
             } else {
@@ -103,7 +115,8 @@ impl Projects {
         }
         let mut stopped = 0;
         self.list.retain(|project| {
-            let keep = project.default || project.server.is_some();
+            let keep =
+                project.default || project.server.is_some() || is_starting(&project.launch.dir);
             stopped += usize::from(!keep);
             keep || stopped <= PAST_RUNS
         });
@@ -112,7 +125,13 @@ impl Projects {
 
     /// Moves a project to the end of the defaults or the front of the past
     /// runs. A new default takes the port and command of the row's `server`.
-    pub fn toggle_default(&mut self, i: usize, server: Option<usize>, servers: &[Server]) {
+    pub fn toggle_default(
+        &mut self,
+        i: usize,
+        server: Option<usize>,
+        servers: &[Server],
+        is_starting: impl Fn(&str) -> bool,
+    ) {
         let mut project = self.list.remove(i);
         project.default = !project.default;
         if project.default
@@ -123,7 +142,7 @@ impl Projects {
             project.launch.clone_from(launch);
         }
         self.list.insert(self.split(), project);
-        self.observe(servers);
+        self.observe(servers, is_starting);
     }
 
     /// Forgets a stopped past run until its folder is seen running again.
@@ -278,8 +297,8 @@ mod tests {
         drop(file);
 
         projects.file = Some((path.clone(), text));
-        projects.observe(&[server(3000, saved)]);
-        projects.observe(&[]);
+        projects.observe(&[server(3000, saved)], |_| false);
+        projects.observe(&[], |_| false);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         fs::remove_file(path).unwrap();
     }
@@ -313,11 +332,27 @@ mod tests {
             (vec![server(3001, other.clone())], Some(0), 3001),
         ] {
             let mut projects = projects([(true, 3001, saved.clone())]);
-            projects.observe(&running);
+            projects.observe(&running, |_| false);
             let project = &projects.list()[0];
             assert_eq!((project.server, project.port), (bound, port));
             assert_eq!(project.launch.args, "saved");
         }
+    }
+
+    #[test]
+    fn a_start_keeps_its_saved_port_until_its_listener_is_confirmed() {
+        let dir = r"C:\design-kit";
+        let saved = launch(dir, "dev");
+        let mut projects = projects([(true, 8000, saved.clone())]);
+        let running = [server(8000, launch(dir, "other")), server(8001, saved)];
+        projects.observe(&running[1..], |folder| folder == dir);
+        let project = &projects.list()[0];
+        assert_eq!((project.server, project.port), (None, 8000));
+
+        projects.started(&running[1]);
+        projects.observe(&running, |_| false);
+        let project = &projects.list()[0];
+        assert_eq!((project.server, project.port), (Some(1), 8001));
     }
 
     #[test]
@@ -328,7 +363,10 @@ mod tests {
             ([(8000, "low"), (8002, "high")], 0, 8000, "low"),
         ] {
             let mut projects = projects([(false, 8001, launch(dir, "old"))]);
-            projects.observe(&running.map(|(port, args)| server(port, launch(dir, args))));
+            projects.observe(
+                &running.map(|(port, args)| server(port, launch(dir, args))),
+                |_| false,
+            );
             let project = &projects.list()[0];
             assert_eq!((project.server, project.port), (Some(bound), port));
             assert_eq!(project.launch.args, args);
@@ -343,8 +381,8 @@ mod tests {
             (false, 2, launch(r"C:\older\", "")),
             (false, 3, stopped.clone()),
         ]);
-        projects.observe(&[server(3, stopped)]);
-        projects.observe(&[]);
+        projects.observe(&[server(3, stopped)], |_| false);
+        projects.observe(&[], |_| false);
         assert_eq!(ports(&projects), [1, 3, 2]);
     }
 
@@ -354,7 +392,7 @@ mod tests {
         let mut projects = projects(std::array::from_fn::<_, 12, _>(|port| {
             (false, port as u16, project(port as u16))
         }));
-        projects.observe(&[server(11, project(11))]);
+        projects.observe(&[server(11, project(11))], |_| false);
         assert_eq!(ports(&projects), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]);
     }
 
@@ -372,7 +410,7 @@ mod tests {
             server(2, launch(r"C:\running-default\", "")),
             server(3, launch(r"C:\running\", "")),
         ];
-        projects.observe(&running);
+        projects.observe(&running, |_| false);
         for i in 0..3 {
             projects.remove_past(i);
         }
@@ -380,11 +418,11 @@ mod tests {
 
         projects.remove_past(3);
         assert_eq!(ports(&projects), [1, 2, 3, 5]);
-        projects.observe(&running);
+        projects.observe(&running, |_| false);
         assert_eq!(ports(&projects), [1, 2, 3, 5]);
 
         running.push(server(4, removed));
-        projects.observe(&running);
+        projects.observe(&running, |_| false);
         assert_eq!(ports(&projects), [1, 2, 4, 3, 5]);
     }
 
@@ -401,10 +439,10 @@ mod tests {
             server(5, launch(dir, "low")),
             server(6, launch(dir, "clicked")),
         ];
-        projects.toggle_default(3, Some(1), &running);
+        projects.toggle_default(3, Some(1), &running, |_| false);
         assert_eq!(ports(&projects), [1, 2, 6, 3]);
         assert_eq!(projects.list()[2].launch.args, "clicked");
-        projects.toggle_default(0, None, &running);
+        projects.toggle_default(0, None, &running, |_| false);
         assert_eq!(ports(&projects), [2, 6, 1, 3]);
     }
 }
