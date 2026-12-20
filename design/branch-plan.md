@@ -25,18 +25,16 @@ matches, and `detached` when no unique match exists in the implementation plan.
 
 ## Implementation
 
-`src/branches.rs` owns one background worker and an in-memory directory-to-branch
-cache. The existing one-second UI poll requests at most one batch at a time for
-unique running and saved folders. Hidden `git -C <directory> symbolic-ref --quiet
-HEAD` lookups support nested folders and linked worktrees, including unborn
+`src/branches.rs` reads branches on demand for the rows in each menu.
+Hidden `git -C <directory> symbolic-ref --quiet HEAD` lookups support
+nested folders and linked worktrees, including unborn
 branches. Exit code 1 triggers `for-each-ref --points-at=HEAD --count=2` over
 `refs/heads/`; other failures produce no label. Both commands preserve Unicode
 and slashes and ignore inherited Git environment overrides.
 
 Each folder lookup shares one two-second deadline across its commands and uses
-bounded pipe reads. Shutdown cancels
-and reaps the child before joining the worker. Removed folders lose cached
-metadata and stale results cannot restore them. Branch changes update menu
+bounded pipe reads. Shutdown cancels and reaps the child before joining the
+worker. Stale results cannot restore removed folders. Branch changes update menu
 geometry after an active click or drag ends, without changing server identity,
 saved commands or project history.
 
@@ -45,7 +43,8 @@ next completed background refresh. Saving or starting never freezes them.
 An inferred name can change when a matching branch moves. The branch describes
 the current checkout, not necessarily compiled output.
 No new Rust dependency, storage format, setting or installer change is needed.
-`design/spec.md` records the behavior; `src/theme.rs` owns visual values.
+The [server menu specification](spec.md#server-menu) describes caching and
+refresh. `src/theme.rs` owns visual values.
 
 ## Maintenance and verification
 

@@ -31,124 +31,126 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
 const MAX_OUTPUT: usize = 64 * 1024;
 
-type Entries = Vec<(String, Option<String>)>;
-type Request = (Arc<AtomicBool>, Vec<String>);
+// Fallback for folders without a confirmed diff, including past runs in Defaults.
+const BRANCH_RETRY: Duration = Duration::from_secs(3);
+
+struct BranchRow {
+    dir: String,
+    name: Option<String>,
+    pending: Option<Arc<AtomicBool>>,
+    retry_at: Instant,
+}
+
+impl Drop for BranchRow {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.pending {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 pub struct Branches {
-    entries: Entries,
-    requests: Option<Sender<Request>>,
-    results: Receiver<(Arc<AtomicBool>, Entries)>,
-    pending: bool,
-    priority: Option<String>,
-    stop: Arc<AtomicBool>,
+    rows: Vec<BranchRow>,
+    requests: Option<Sender<(String, Arc<AtomicBool>)>>,
+    results: Receiver<(Arc<AtomicBool>, Option<String>)>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Branches {
     pub fn new(ready: impl Fn() + Send + 'static) -> Self {
-        let (requests, folders) = mpsc::channel::<Request>();
+        let (requests, folders) = mpsc::channel::<(String, Arc<AtomicBool>)>();
         let (results, receiver) = mpsc::channel();
         let worker = thread::spawn(move || {
-            while let Ok((cancelled, dirs)) = folders.recv() {
-                let mut entries = Vec::new();
-                for dir in dirs {
-                    if cancelled.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let branch = read(&dir, &cancelled);
-                    entries.push((dir, branch));
+            while let Ok((dir, stop)) = folders.recv() {
+                if stop.load(Ordering::Relaxed) {
+                    continue;
                 }
-                if results.send((cancelled, entries)).is_err() {
+                let branch = read(&dir, &stop);
+                if results.send((stop, branch)).is_err() {
                     break;
                 }
                 ready();
             }
         });
         Self {
-            entries: Vec::new(),
+            rows: Vec::new(),
             requests: Some(requests),
             results: receiver,
-            pending: false,
-            priority: None,
-            stop: Arc::new(AtomicBool::new(false)),
             worker: Some(worker),
         }
     }
 
-    /// Start needs this one result even when a batch of old folders is still running.
-    pub fn prioritize(&mut self, dir: &str) {
-        if self.checked(dir)
-            || self
-                .priority
-                .as_deref()
-                .is_some_and(|pending| pending.eq_ignore_ascii_case(dir))
-        {
-            return;
-        }
-        self.stop.store(true, Ordering::Relaxed);
-        self.stop = Arc::new(AtomicBool::new(false));
-        self.request(vec![dir.to_owned()]);
-        self.priority = self.pending.then(|| dir.to_owned());
-    }
-
-    fn request(&mut self, dirs: Vec<String>) {
-        self.pending = self
-            .requests
-            .as_ref()
-            .is_some_and(|requests| requests.send((Arc::clone(&self.stop), dirs)).is_ok());
-    }
-
-    /// Pick up completed reads immediately. Only the poll repeats a completed lookup.
-    pub fn refresh(&mut self, dirs: &[&str], poll: bool) -> bool {
-        let tracked = |dir: &str| dirs.iter().any(|d| d.eq_ignore_ascii_case(dir));
-        let before = self.entries.len();
-        self.entries.retain(|(dir, _)| tracked(dir));
-        let mut changed = before != self.entries.len();
-        while let Ok((cancelled, mut entries)) = self.results.try_recv() {
-            // An old batch may have sent its results just before Start interrupted it.
-            if cancelled.load(Ordering::Relaxed) {
-                continue;
-            }
-            self.pending = false;
-            entries.retain(|(dir, _)| tracked(dir));
-            if self.priority.take().is_some() {
-                changed |= !entries.is_empty();
-                self.entries.extend(entries);
-            } else {
-                changed |= entries != self.entries;
-                self.entries = entries;
+    /// Deliver each label as it arrives, even if another folder is slow or offline.
+    pub fn refresh(&mut self, dirs: &[&str], diffs: &Diffs) -> bool {
+        let now = Instant::now();
+        self.rows
+            .retain(|row| dirs.iter().any(|d| d.eq_ignore_ascii_case(&row.dir)));
+        let mut changed = false;
+        while let Ok((stop, name)) = self.results.try_recv() {
+            if let Some(row) = self.rows.iter_mut().find(|row| {
+                row.pending
+                    .as_ref()
+                    .is_some_and(|job| Arc::ptr_eq(job, &stop))
+            }) {
+                row.pending = None;
+                row.retry_at = now + BRANCH_RETRY;
+                changed |= row.name != name;
+                row.name = name;
             }
         }
-        if !self.pending && !dirs.is_empty() && (poll || dirs.iter().any(|dir| !self.checked(dir)))
-        {
-            let mut requested: Vec<_> = dirs.iter().map(|dir| (*dir).to_owned()).collect();
-            requested.sort_by_cached_key(|dir| dir.to_ascii_lowercase());
-            requested.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-            self.request(requested);
+        for &dir in dirs {
+            if self.row(dir).is_none() {
+                self.rows.push(BranchRow {
+                    dir: dir.to_owned(),
+                    name: None,
+                    pending: None,
+                    retry_at: now,
+                });
+            }
+        }
+        for row in &mut self.rows {
+            if let Some(name) = diffs.confirmed_branch(&row.dir) {
+                if row.name.as_deref() != Some(name) {
+                    row.name = Some(name.to_owned());
+                    changed = true;
+                }
+                row.retry_at = now + BRANCH_RETRY;
+            } else if row.pending.is_none() && now >= row.retry_at {
+                let stop = Arc::new(AtomicBool::new(false));
+                if self
+                    .requests
+                    .as_ref()
+                    .is_some_and(|tx| tx.send((row.dir.clone(), Arc::clone(&stop))).is_ok())
+                {
+                    row.pending = Some(stop);
+                }
+            }
         }
         changed
     }
 
-    fn entry(&self, dir: &str) -> Option<&Option<String>> {
-        self.entries
+    fn row(&self, dir: &str) -> Option<&BranchRow> {
+        self.rows
             .iter()
-            .find(|(folder, _)| folder.eq_ignore_ascii_case(dir))
-            .map(|(_, branch)| branch)
+            .find(|row| row.dir.eq_ignore_ascii_case(dir))
     }
 
     pub fn get(&self, dir: &str) -> Option<&str> {
-        self.entry(dir)?.as_deref()
+        self.row(dir)?.name.as_deref()
     }
 
-    /// A first lookup has finished, even if the folder has no branch.
-    pub fn checked(&self, dir: &str) -> bool {
-        self.entry(dir).is_some()
+    pub fn pending(&self) -> bool {
+        self.rows.iter().any(|row| row.pending.is_some())
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
     }
 }
 
 impl Drop for Branches {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.clear();
         self.requests.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -375,11 +377,25 @@ impl Diffs {
         }
     }
 
-    pub fn get(&self, dir: &str, branch: &str) -> Option<DiffCounts> {
-        let row = self
-            .rows
+    /// Dropping unfinished rows cancels their jobs. Keep confirmed snapshots for reopening.
+    pub fn pause(&mut self) {
+        self.rows.retain(|row| row.pending.is_none());
+    }
+
+    fn row(&self, dir: &str) -> Option<&DiffRow> {
+        self.rows
             .iter()
-            .find(|row| row.dir.eq_ignore_ascii_case(dir))?;
+            .find(|row| row.dir.eq_ignore_ascii_case(dir))
+    }
+
+    fn confirmed_branch(&self, dir: &str) -> Option<&str> {
+        let snapshot = self.row(dir)?.snapshot.as_ref()?;
+        let (name, _) = snapshot.result.as_ref()?;
+        (snapshot.unchanged() == Some(true)).then_some(name)
+    }
+
+    pub fn get(&self, dir: &str, branch: &str) -> Option<DiffCounts> {
+        let row = self.row(dir)?;
         (row.branch == branch && row.shown != DiffCounts::default()).then_some(row.shown)
     }
 
@@ -423,11 +439,7 @@ impl Diffs {
             false
         });
         for &(dir, branch) in dirs {
-            if !self
-                .rows
-                .iter()
-                .any(|row| row.dir.eq_ignore_ascii_case(dir))
-            {
+            if self.row(dir).is_none() {
                 self.rows.push(DiffRow {
                     dir: dir.to_owned(),
                     branch: branch.to_owned(),
@@ -811,41 +823,56 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_menu_cancels_unfinished_lookups() {
+        let repo = Repo::new();
+        let dir = repo.dir();
+        let mut branches = Branches::new(|| {});
+        let mut diffs = Diffs::new(|| {});
+        branches.refresh(&[&dir], &diffs);
+        diffs.refresh(&[(&dir, "main")], true);
+        let branch = branches.rows[0].pending.clone().unwrap();
+        let diff = diffs.rows[0].pending.clone().unwrap();
+        branches.clear();
+        diffs.pause();
+        assert!(branch.load(Ordering::Relaxed));
+        assert!(diff.load(Ordering::Relaxed));
+        assert!(!branches.pending());
+    }
+
+    #[test]
     fn refreshes_branches_and_discards_removed_folders() {
         let repo = Repo::new();
         let mut branches = Branches::new(|| {});
+        let diffs = Diffs::new(|| {});
         let dir = repo.dir();
         let uppercase = dir.to_ascii_uppercase();
         let dirs = [dir.as_str(), uppercase.as_str()];
         let wait = |branches: &mut Branches, expected: Option<&str>| {
             let started = Instant::now();
+            for row in &mut branches.rows {
+                row.retry_at = started;
+            }
             while branches.get(&dir) != expected {
-                branches.refresh(&dirs, true);
+                branches.refresh(&dirs, &diffs);
                 assert!(started.elapsed() < Duration::from_secs(10));
                 thread::sleep(POLL);
             }
         };
-        assert!(!branches.checked(&dir));
         wait(&mut branches, Some("main"));
+        assert_eq!(branches.rows.len(), 1);
         repo.git(&["symbolic-ref", "HEAD", "refs/heads/feature/menu"]);
         wait(&mut branches, Some("feature/menu"));
         let head = repo.0.join(".git/HEAD");
         let backup = repo.0.join(".git/HEAD.before");
         fs::rename(&head, &backup).unwrap();
         wait(&mut branches, None);
-        assert!(branches.checked(&dir));
+        branches.refresh(&dirs, &diffs);
+        assert!(!branches.pending());
         fs::rename(&backup, &head).unwrap();
         wait(&mut branches, Some("feature/menu"));
-        assert!(branches.refresh(&[], true));
+        branches.refresh(&[], &diffs);
         assert_eq!(branches.get(&dir), None);
-        assert!(!branches.checked(&dir));
-        // A result already in flight must not restore a removed folder.
-        while branches.pending {
-            branches.refresh(&[], true);
-            thread::sleep(POLL);
-        }
-        assert_eq!(branches.get(&dir), None);
-        assert!(!branches.checked(&dir));
+        assert!(branches.rows.is_empty());
     }
 
     #[test]
@@ -918,13 +945,24 @@ mod tests {
             (&uppercase, "topic"),
         ];
         wait(&mut diffs, &dirs, "topic", Some(1));
+        let mut branches = Branches::new(|| {});
+        diffs.pause();
+        branches.refresh(&[linked], &diffs);
         diffs.refresh(&dirs, true);
+        assert_eq!(branches.get(linked), Some("topic"));
+        assert!(!branches.pending());
+        assert!(diffs.row(linked).unwrap().pending.is_none());
         assert_eq!(diffs.get(linked, "topic"), Some(additions(1)));
         assert_eq!(diffs.get(nested, "topic"), diffs.get(linked, "topic"));
-        assert_eq!(diffs.get(&repo.dir(), "main"), None);
+        assert_eq!(diffs.get(&dir, "main"), None);
 
+        branches.clear();
+        diffs.pause();
         repo.git(&["-C", linked, "switch", "-c", "next"]);
         fs::write(&file, "one\ntwo\n").unwrap();
+        branches.refresh(&[linked], &diffs);
+        assert_eq!(branches.get(linked), None);
+        assert!(branches.pending());
         // The diff reader can finish a checkout change before the branch label catches up.
         wait(&mut diffs, &dirs, "topic", None);
         let dirs = [(linked, "next")];

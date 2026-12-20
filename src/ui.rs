@@ -246,15 +246,6 @@ fn contains(rect: Rect, (x, y): (f32, f32)) -> bool {
     x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]
 }
 
-/// `observe` keeps one project per folder, including those serving multiple ports.
-fn menu_dirs(projects: &Projects) -> impl Iterator<Item = &str> {
-    projects
-        .list()
-        .iter()
-        .filter(|project| project.default || project.server.is_some())
-        .map(|project| project.launch.dir.as_str())
-}
-
 fn starting_in(starts: &[Starting], dir: &str) -> bool {
     starts
         .iter()
@@ -329,10 +320,6 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
     with(|state| {
         let (servers, _) = state.scanner.scan(&mut state.starting);
         state.apply(servers);
-        state.try_menu_request();
-        // A slow past run must not hold up the first server-menu counts.
-        let dirs: Vec<_> = menu_dirs(&state.projects).collect();
-        state.branches.refresh(&dirs, true);
     });
     let result = TaskbarHost::builder(full_width as f64)
         .height_dip(strip::HEIGHT as f64)
@@ -557,7 +544,7 @@ impl State {
         for index in started {
             self.open(&self.servers[index]);
         }
-        self.refresh_git(true);
+        self.refresh_git();
         if self.menu_open() && self.mode == Mode::Normal {
             self.editor_ready();
             if self.editor.exe.is_some() {
@@ -959,24 +946,26 @@ impl State {
 
     fn show_menu(&mut self) {
         let opening = !self.menu_open();
-        if opening && self.mode == Mode::Normal {
-            // A result or file change can beat its window message to this first frame.
-            self.refresh_branches(false);
-            self.refresh_diffs(true);
+        if opening {
+            self.read_git(true);
         }
         let rows = self.rows();
         let can_open = match rows.as_slice() {
             [] => false,
             [
-                Row::Item {
-                    server: Some(i), ..
+                row @ Row::Item {
+                    server: Some(_), ..
                 },
-            ] => self.servers[*i]
-                .launch
-                .as_ref()
-                .is_some_and(|launch| self.branches.get(&launch.dir).is_some()),
+            ] => self
+                .row_dir(*row)
+                .is_some_and(|dir| self.branches.get(dir).is_some()),
             _ => true,
         };
+        // A lone server needs a branch to justify a menu. Its result wakes us
+        // without making the pointer wait through another hover delay.
+        if opening && !can_open && self.branches.pending() {
+            return;
+        }
         if self.view.is_null() || !can_open {
             self.hide_menu();
             self.rehover();
@@ -1035,25 +1024,25 @@ impl State {
         };
         if !request.is_fresh() {
             self.menu_request = None;
+            if !self.menu_open() {
+                self.branches.clear();
+            }
             return;
         }
         if self.mode == Mode::Toggle {
             self.close_toggle();
         }
-        if let Some(dir) = self.single_server_dir()
-            && !self.branches.checked(dir)
-        {
-            let dir = dir.to_owned();
-            self.branches.prioritize(&dir);
-            return;
-        }
         if self.view.is_null() || unsafe { IsWindowVisible(self.view) } == 0 {
             return;
         }
-        self.menu_request = None;
         let was_open = self.menu_open();
         self.show_menu();
-        if self.menu_open() {
+        let open = self.menu_open();
+        if !open && self.branches.pending() {
+            return;
+        }
+        self.menu_request = None;
+        if open {
             if request.is_fresh() && unsafe { SetForegroundWindow(self.menu) } != 0 {
                 self.focus = MenuFocus::FindingFirst;
                 self.cancel_hover_timer();
@@ -1066,45 +1055,37 @@ impl State {
         }
     }
 
-    fn single_server_dir(&self) -> Option<&str> {
-        match self.rows().as_slice() {
-            [
-                row @ Row::Item {
-                    server: Some(_), ..
-                },
-            ] => self.row_dir(*row),
-            _ => None,
-        }
-    }
-
-    fn refresh_branches(&mut self, poll: bool) -> bool {
+    fn read_git(&mut self, opening: bool) -> bool {
+        let defaults = self.mode == Mode::Toggle;
         let dirs: Vec<_> = self
             .projects
             .list()
             .iter()
+            .filter(|p| defaults || p.default || p.server.is_some())
             .map(|p| p.launch.dir.as_str())
             .collect();
-        self.branches.refresh(&dirs, poll)
-    }
-
-    fn refresh_diffs(&mut self, opening: bool) -> bool {
-        let dirs: Vec<_> = menu_dirs(&self.projects)
+        let changed = self.branches.refresh(&dirs, &self.diffs);
+        if defaults {
+            return changed;
+        }
+        let rows: Vec<_> = dirs
+            .into_iter()
             .filter_map(|dir| Some((dir, self.branches.get(dir)?)))
             .collect();
-        self.diffs.refresh(&dirs, opening)
+        self.diffs.refresh(&rows, opening) || changed
     }
 
-    fn refresh_git(&mut self, poll: bool) {
-        let open = self.menu_open();
-        let normal = self.mode == Mode::Normal;
-        let held = open && (self.pressed.is_some() || self.drag.is_some());
-        // Keep a held row fixed. Preparing counts cannot resize the Defaults view.
-        let branches_changed = !held && self.refresh_branches(poll);
-        let diffs_changed = (!held || !normal) && self.refresh_diffs(false);
-        if open && (branches_changed || (normal && diffs_changed)) {
-            self.show_menu();
-        } else if !open && branches_changed && self.hover == Some(Part::Label) {
-            self.arm_hover(menu::SHOW_DELAY_MS);
+    fn refresh_git(&mut self) {
+        if self.menu_open() {
+            if self.pressed.is_none() && self.drag.is_none() && self.read_git(false) {
+                self.show_menu();
+            }
+        } else if self.menu_request.is_none() && self.branches.pending() {
+            if self.hover == Some(Part::Label) && self.hover_deadline.is_none() {
+                self.show_menu();
+            } else {
+                self.branches.clear();
+            }
         }
         self.try_menu_request();
     }
@@ -1385,8 +1366,13 @@ impl State {
 
     /// Closes the normal menu. The toggle view closes through `close_toggle`.
     fn hide_menu(&mut self) {
+        if self.mode == Mode::Toggle {
+            return;
+        }
         self.cancel_hover_timer();
-        if self.mode == Mode::Normal && !self.menu_rows.is_empty() {
+        self.branches.clear();
+        self.diffs.pause();
+        if !self.menu_rows.is_empty() {
             self.focus = MenuFocus::Hover;
             self.pressed = None;
             unsafe { ShowWindow(self.menu, SW_HIDE) };
@@ -2037,11 +2023,11 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     let request = instance::MenuRequest::from_message(w, l);
                     if request.is_fresh() {
                         state.menu_request = Some(request);
-                        state.refresh_git(false);
+                        state.refresh_git();
                     }
                 });
             }
-            REFRESH_MENU => _ = with(|state| state.refresh_git(false)),
+            REFRESH_MENU => _ = with(State::refresh_git),
             EDITOR_READY => _ = with(State::editor_ready),
             WM_CAPTURECHANGED => _ = with(State::end_drag),
             BUTTON_DOWN => _ = with(|state| state.button_down(w as u32, l as HWND)),

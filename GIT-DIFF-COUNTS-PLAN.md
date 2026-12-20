@@ -1,6 +1,6 @@
 # Live Git diff counts in the server menu
 
-This plan predates the change to keep counts ready while the menu is closed. The current refresh behavior is in the [server menu specification](design/spec.md#server-menu).
+The [server menu specification](design/spec.md#server-menu) covers when Portside reads Git, reuses cached results and cancels pending work.
 
 ## What the menu shows
 
@@ -24,13 +24,6 @@ design-kit · main  +22 −9       :8000  [VS Code]
    ```
 
 3. Set `LC_ALL=C` on the diff child. Read the unsigned line totals from the `(+)` and `(-)` fields and ignore the file count. A successful empty summary or an omitted side means zero. The single summary line fits the existing output bound even with many changed paths. Binary-only changes and pure renames add no lines. Missing Git, missing commits, failed reads and timeouts clear the affected counts independently of the branch label. [Git’s summary implementation](https://github.com/git/git/blob/master/diff.c) · [Git process options](https://git-scm.com/docs/git)
-
-## Refresh while the menu is open
-
-- Keep the existing branch worker available to `Branches::prioritize`. Windows Start and the single-server hover menu use the branch to decide whether the menu can open. On the first successful normal `State::show_menu`, request counts immediately without delaying the first paint. [Menu opening and refresh](src/ui.rs)
-- Use one cancellable background diff worker and the existing one-second `POLL` timer. Collect visible item folders through `menu_rows` and `row_dir`, using the rows with a branch to display. Deduplicate folder paths using the existing Windows comparison. Resolve roots off the UI thread and share one diff result per worktree per pass, including across ports and nested project folders. Keep counts in memory.
-- Consume completed results on the poll and start the next pass when the previous pass finishes. Apply results only to the current menu opening, folder and branch. Prune removed rows. Closing the menu or entering Defaults cancels the pass and clears its display cache. Reopening requests fresh values.
-- Apply changed totals with branch changes through `show_menu`, which remeasures the popup, positions its controls and rechecks the pointer. Use the existing press/drag guard before changing displayed geometry. A completed commit clears the counts on the next successful refresh, even if the server list stays the same. [Refresh, presentation and close paths](src/ui.rs)
 
 ## Draw the row and handle input
 
