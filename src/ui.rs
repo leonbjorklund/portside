@@ -1,5 +1,5 @@
-//! The strip in the taskbar and the server menu above it. Everything runs on
-//! the UI thread. Window procedures reach the shared state through `with`.
+//! The strip in the taskbar and the server menu above it.
+//! Window procedures reach the shared state through `with`.
 
 use crate::{
     branches::{Branches, Diffs},

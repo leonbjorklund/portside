@@ -1053,11 +1053,13 @@ mod tests {
             ("[::]:0", "localhost", "[::1]"),
         ] {
             let listener = TcpListener::bind(listen).unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let socket = listener.local_addr().unwrap();
+            let port = socket.port();
             let (_, _, address) = super::listeners()
                 .into_iter()
                 .find(|&(pid, found, _)| pid == std::process::id() && found == port)
                 .unwrap();
+            assert_eq!(address, socket.ip(), "{listen}");
             let server = super::Server {
                 port,
                 pid: std::process::id(),
@@ -1176,19 +1178,6 @@ mod tests {
             (r#""C:\node.exe vite.js"#, ""),
         ] {
             assert_eq!(super::arguments(line), args, "{line}");
-        }
-    }
-
-    #[test]
-    fn finds_loopback_and_wildcard_listeners() {
-        let pid = std::process::id();
-        for address in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
-            let listener = TcpListener::bind(address).unwrap();
-            let socket = listener.local_addr().unwrap();
-            assert!(
-                super::listeners().contains(&(pid, socket.port(), socket.ip())),
-                "{address}"
-            );
         }
     }
 
