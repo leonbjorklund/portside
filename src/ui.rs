@@ -224,8 +224,6 @@ struct State {
     /// The project whose handle is being dragged.
     drag: Option<usize>,
     wheel: i32,
-    /// The strip's width with a server, and the width the host is built with.
-    full_width: f32,
     /// Kept once created, so the strip can resize with the servers.
     host: Option<TaskbarHost>,
 }
@@ -255,8 +253,7 @@ fn starting_in(starts: &[Starting], dir: &str) -> bool {
 pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let renderer = Renderer::new()?;
-    // Wide enough for every state with a server, so the strip never shifts
-    // along the taskbar. The host measures its position against this width.
+    // The host uses the widest layout to keep the left edge fixed as the label changes.
     let full_width = TEXT_X
         + renderer.measure("99/99", COUNT_TEXT)
         + strip::COUNT_TO_NAME
@@ -314,7 +311,6 @@ pub fn run(request: Option<instance::MenuRequest>) -> Result<(), String> {
         editor_scans: HashMap::new(),
         drag: None,
         wheel: 0,
-        full_width,
         host: None,
     }));
     with(|state| {
@@ -454,17 +450,12 @@ impl State {
         unsafe { IsWindowVisible(self.menu) != 0 }
     }
 
-    /// Sizes the strip in the taskbar: just the globe with no servers.
+    /// The globe stays visible even when there is no hover target.
     fn fit(&self) {
-        let Some(host) = &self.host else {
-            return;
-        };
-        let width = if self.servers.is_empty() {
-            GLOBE[2] + strip::LABEL_PAD_X
-        } else {
-            self.full_width
-        };
-        let _ = host.set_width_dip(width.into());
+        if let Some(host) = &self.host {
+            let width = self.layout.label[2].max(GLOBE[2] + strip::LABEL_PAD_X);
+            let _ = host.set_width_dip(width.into());
+        }
     }
 
     fn relayout(&mut self) {
@@ -494,6 +485,7 @@ impl State {
             layout.label = [strip::LEAD, LABEL_TOP, right, LABEL_TOP + strip::HIT_H];
         }
         self.layout = layout;
+        self.fit();
     }
 
     fn invalidate(&self, hwnd: HWND) {
@@ -568,7 +560,6 @@ impl State {
         self.projects
             .observe(&self.servers, |dir| starting_in(&self.starting, dir));
         self.relayout();
-        self.fit();
         if self.menu_open() {
             self.show_menu();
         } else {

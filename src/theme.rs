@@ -75,9 +75,7 @@ pub mod strip {
 
     pub const GLOBE_TO_TEXT: f32 = 7.0;
     pub const COUNT_TO_NAME: f32 = 10.0;
-    /// Reserved for the name and port, so cycling never moves anything. The
-    /// hover rect hugs the text, and the name is cut with "…" where it would
-    /// pass this width. The port is never cut.
+    /// Maximum width of the name and port. Only the name can be cut with "…".
     pub const NAME_SLOT_W: f32 = 158.0;
     pub const NAME_TO_PORT: f32 = 5.0;
 }

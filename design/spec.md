@@ -19,7 +19,7 @@ A project is one working directory. `%APPDATA%\Portside\projects.tsv` stores the
 
 ## The strip
 
-The strip is the label: one hover rect holding, left to right, the globe, count, name and port. With one or more servers the strip keeps the width of the two-or-more state, so it never shifts along the taskbar. With none it shrinks to the globe and the padding around it, so it covers no more of the taskbar than it shows. The strip's left edge stays put across these widths.
+The strip holds the globe, count, name and port from left to right. Its left edge stays put and its right edge follows the current label's hover area. With no servers it shrinks to the globe and its padding.
 
 ```
 (globe) 2/3  portside :3000
@@ -29,11 +29,11 @@ The count, name and port are all `STRIP_SIZE`, agent-usage-overlay's text size, 
 
 - **Globe:** the Segoe Fluent Icons Globe glyph (`GLOBE`) at `ICON_SIZE` in `TEXT`, centered vertically. `GLOBE_TO_TEXT` separates it from the count, or from the name when there is no count.
 - **Count:** the position and total among running servers (`2/3`) in `TEXT_DIM` with tabular digits, right-aligned in the width of the total written twice (`12/12`) so cycling never moves the name. `COUNT_TO_NAME` separates it from the name.
-- **Name and port:** the name is `TEXT`, the port `TEXT_DIM`. `NAME_SLOT_W` is reserved for them, so cycling never moves anything. A long name is cut with "…"; the port never is.
+- **Name and port:** the name is `TEXT`, the port `TEXT_DIM`. Together they take up to `NAME_SLOT_W`. A long name is cut with "…". The port always fits.
 
 ## Interaction
 
-- **Hover the label:** a rounded `HOVER_ALPHA` background that hugs the globe, count, name and port. The empty space to its right does nothing. With no servers running and at least one default, the globe alone is the label and takes this background.
+- **Hover the label:** a rounded `HOVER_ALPHA` background that hugs the globe, count, name and port. With no servers running and at least one default, the globe alone is the label and takes this background.
 - **Scroll anywhere on the strip:** scrolling down moves to the next running server, scrolling up to the previous. It wraps around.
 - **Click the label:** open the server over HTTP in the default browser. An IPv4 loopback listener opens at its address; an IPv6 listener or a server listening on every address opens at `localhost`. If another server shares its port, an IPv6 or wildcard listener opens at its family's loopback address (`[::1]` or `127.0.0.1`) instead.
 - **Middle-click the label:** stop the server it shows, as if you pressed Ctrl+C in its terminal, so every process in that terminal gets the Ctrl+C. A server without a terminal, or one still running two seconds later, is ended along with every process it started. Nothing shows while it stops; it leaves the strip within a second of exiting. If it can't be stopped (an elevated server), nothing happens.
